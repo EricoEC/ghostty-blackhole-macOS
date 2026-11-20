@@ -30,9 +30,6 @@
 #include <thread>
 #include <vector>
 
-// -------------------------------------------------------------
-// 预设数据
-// -------------------------------------------------------------
 struct DiskPreset {
     float temp, incl, roll, inner, outer, opac, dopp, beam, gain, contr, wind, speed, expo, star;
 };
@@ -63,13 +60,10 @@ static const char* DEFAULT_PRESET_NAMES[16] = {
     "Top-down Galaxy", "White Dwarf Beam", "Solar Forge", "Obsidian Eye"
 };
 
-// -------------------------------------------------------------
-// ScreenCaptureKit Delegate 捕获流
-// -------------------------------------------------------------
 @interface ScreenCaptureHelper : NSObject <SCStreamOutput, SCStreamDelegate>
 @property (nonatomic, strong) SCStream *stream;
 @property (nonatomic, assign) BOOL isStreaming;
-- (void)startWithWindow:(NSWindow *)excludeWindow width:(int)w height:(int)h;
+- (void)startWithWidth:(int)w height:(int)h;
 - (void)stop;
 - (bool)getLatestFrameWidth:(int*)outW height:(int*)outH data:(std::vector<uint8_t>&)outData;
 @end
@@ -85,7 +79,7 @@ static const char* DEFAULT_PRESET_NAMES[16] = {
 - (instancetype)init {
     self = [super init];
     if (self) {
-        _isStreaming = false;
+        _isStreaming = NO;
         _frameWidth = 0;
         _frameHeight = 0;
         _hasNewFrame = false;
@@ -93,13 +87,10 @@ static const char* DEFAULT_PRESET_NAMES[16] = {
     return self;
 }
 
-- (void)startWithWindow:(NSWindow *)excludeWindow width:(int)w height:(int)h {
+- (void)startWithWidth:(int)w height:(int)h {
     if (@available(macOS 12.3, *)) {
         [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *content, NSError *error) {
-            if (error || !content || content.displays.count == 0) {
-                NSLog(@"[ScreenCaptureKit] getShareableContent failed: %@", error);
-                return;
-            }
+            if (error || !content || content.displays.count == 0) return;
             SCDisplay *mainDisplay = content.displays.firstObject;
             for (SCDisplay *d in content.displays) {
                 if (d.displayID == CGMainDisplayID()) {
@@ -108,36 +99,24 @@ static const char* DEFAULT_PRESET_NAMES[16] = {
                 }
             }
 
-            SCContentFilter *filter;
-            if (excludeWindow) {
-                filter = [[SCContentFilter alloc] initWithDisplay:mainDisplay excludingApplications:@[] exceptingWindows:@[]];
-            } else {
-                filter = [[SCContentFilter alloc] initWithDisplay:mainDisplay excludingWindows:@[]];
-            }
-
+            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:mainDisplay excludingWindows:@[]];
             SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
             cfg.showsCursor = NO;
             cfg.capturesAudio = NO;
             cfg.width = w > 0 ? w : mainDisplay.width;
             cfg.height = h > 0 ? h : mainDisplay.height;
             cfg.pixelFormat = kCVPixelFormatType_32BGRA;
-            cfg.minimumFrameInterval = CMTimeMake(1, 30); // 30 fps
+            cfg.minimumFrameInterval = CMTimeMake(1, 30);
             cfg.queueDepth = 3;
 
             NSError *streamError = nil;
             self.stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:self];
             [self.stream addStreamOutput:self type:SCStreamOutputTypeScreen sampleHandlerQueue:dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0) error:&streamError];
-            if (streamError) {
-                NSLog(@"[ScreenCaptureKit] addStreamOutput error: %@", streamError);
-                return;
-            }
+            if (streamError) return;
 
             [self.stream startCaptureWithCompletionHandler:^(NSError *startError) {
-                if (startError) {
-                    NSLog(@"[ScreenCaptureKit] startCapture error: %@", startError);
-                } else {
-                    self.isStreaming = true;
-                    NSLog(@"[ScreenCaptureKit] Stream successfully started (%dx%d)", (int)cfg.width, (int)cfg.height);
+                if (!startError) {
+                    self.isStreaming = YES;
                 }
             }];
         }];
@@ -151,7 +130,7 @@ static const char* DEFAULT_PRESET_NAMES[16] = {
             self.stream = nil;
         }
     }
-    self.isStreaming = false;
+    self.isStreaming = NO;
 }
 
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer ofType:(SCStreamOutputType)type {
@@ -172,15 +151,14 @@ static const char* DEFAULT_PRESET_NAMES[16] = {
         }
         _frameWidth = (int)width;
         _frameHeight = (int)height;
-        // 转换 BGRA -> RGBA 并紧凑排布
         for (size_t y = 0; y < height; ++y) {
             uint8_t *rowSrc = src + y * bytesPerRow;
             uint8_t *rowDst = _latestBuffer.data() + y * width * 4;
             for (size_t x = 0; x < width; ++x) {
-                rowDst[x * 4 + 0] = rowSrc[x * 4 + 2]; // R
-                rowDst[x * 4 + 1] = rowSrc[x * 4 + 1]; // G
-                rowDst[x * 4 + 2] = rowSrc[x * 4 + 0]; // B
-                rowDst[x * 4 + 3] = rowSrc[x * 4 + 3]; // A
+                rowDst[x * 4 + 0] = rowSrc[x * 4 + 2];
+                rowDst[x * 4 + 1] = rowSrc[x * 4 + 1];
+                rowDst[x * 4 + 2] = rowSrc[x * 4 + 0];
+                rowDst[x * 4 + 3] = rowSrc[x * 4 + 3];
             }
         }
         _hasNewFrame = true;
@@ -199,9 +177,6 @@ static const char* DEFAULT_PRESET_NAMES[16] = {
 }
 @end
 
-// -------------------------------------------------------------
-// Engine 全局状态与线程管理
-// -------------------------------------------------------------
 namespace {
 std::atomic<bool> g_running{false};
 std::atomic<bool> g_shouldStop{false};
@@ -251,65 +226,18 @@ GLuint linkProgram(GLuint vs, GLuint fs) {
     return p;
 }
 
-void renderLoop() {
+void renderLoop(GLFWwindow* window, int fbW, int fbH) {
     @autoreleasepool {
-        if (!glfwInit()) {
-            fprintf(stderr, "glfwInit failed\n");
-            g_running = false;
-            return;
-        }
-
-        NSScreen* screen = [NSScreen mainScreen];
-        NSRect screenRect = [screen frame];
-        CGFloat backingScale = [screen backingScaleFactor];
-        int winW = (int)screenRect.size.width;
-        int winH = (int)screenRect.size.height;
-        int fbW = (int)std::lround(screenRect.size.width * backingScale);
-        int fbH = (int)std::lround(screenRect.size.height * backingScale);
-
-        glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
-        glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
-        glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);
-        glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-        glfwWindowHint(GLFW_TRANSPARENT_FRAMEBUFFER, GLFW_TRUE);
-        glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
-        glfwWindowHint(GLFW_FLOATING, GLFW_TRUE);
-        glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
-
-        GLFWwindow* window = glfwCreateWindow(winW, winH, "BlackHole", nullptr, nullptr);
-        if (!window) {
-            fprintf(stderr, "glfwCreateWindow failed\n");
-            glfwTerminate();
-            g_running = false;
-            return;
-        }
-
-        NSWindow* nsWindow = glfwGetCocoaWindow(window);
-        if (nsWindow) {
-            [nsWindow setSharingType:NSWindowSharingNone]; // 防止被自己录进去
-            [nsWindow setLevel:NSScreenSaverWindowLevel];
-            [nsWindow setCollectionBehavior:
-                NSWindowCollectionBehaviorCanJoinAllSpaces |
-                NSWindowCollectionBehaviorFullScreenAuxiliary |
-                NSWindowCollectionBehaviorStationary |
-                NSWindowCollectionBehaviorIgnoresCycle];
-            [nsWindow setIgnoresMouseEvents:YES];
-            [nsWindow setOpaque:NO];
-            [nsWindow setBackgroundColor:[NSColor clearColor]];
-            [nsWindow setFrame:screenRect display:YES];
-            [nsWindow orderFrontRegardless];
-        }
-
         glfwMakeContextCurrent(window);
         glfwSwapInterval(1);
 
-        // 启动 ScreenCaptureKit
+        NSWindow* nsWindow = glfwGetCocoaWindow(window);
+
         dispatch_async(dispatch_get_main_queue(), ^{
             g_captureHelper = [[ScreenCaptureHelper alloc] init];
-            [g_captureHelper startWithWindow:nsWindow width:fbW height:fbH];
+            [g_captureHelper startWithWidth:fbW height:fbH];
         });
 
-        // 编译 Shader
         std::string fragSource;
         bool consumptionAvail = false;
         FILE* logFile = stderr;
@@ -331,13 +259,13 @@ void main() {
         GLuint mainProgram = linkProgram(vs, fs);
         if (!mainProgram) {
             fprintf(stderr, "Fatal: failed to link main black hole shader program\n");
-            glfwDestroyWindow(window);
-            glfwTerminate();
+            dispatch_async(dispatch_get_main_queue(), ^{
+                glfwDestroyWindow(window);
+            });
             g_running = false;
             return;
         }
 
-        // Fullscreen Quad
         float quad[] = { -1.0f, -1.0f,  1.0f, -1.0f, -1.0f,  1.0f,  1.0f,  1.0f };
         GLuint vao = 0, vbo = 0;
         glGenVertexArrays(1, &vao);
@@ -348,7 +276,6 @@ void main() {
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), nullptr);
         glEnableVertexAttribArray(0);
 
-        // 桌面纹理
         GLuint desktopTex = 0;
         glGenTextures(1, &desktopTex);
         glBindTexture(GL_TEXTURE_2D, desktopTex);
@@ -357,7 +284,6 @@ void main() {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
-        // 初始渐变星空 fallback
         std::vector<uint8_t> fallbackData(fbW * fbH * 4);
         for (int y = 0; y < fbH; ++y) {
             for (int x = 0; x < fbW; ++x) {
@@ -370,10 +296,8 @@ void main() {
         }
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, fbW, fbH, 0, GL_RGBA, GL_UNSIGNED_BYTE, fallbackData.data());
 
-        // 持续吞噬引擎 (Transport)
         DesktopTransport* transport = DesktopTransport_Create(fbW, fbH, stderr);
 
-        // Uniform Locations
         GLint locRes = glGetUniformLocation(mainProgram, "iResolution");
         GLint locTime = glGetUniformLocation(mainProgram, "iTime");
         GLint locCh0 = glGetUniformLocation(mainProgram, "iChannel0");
@@ -407,31 +331,32 @@ void main() {
         std::vector<uint8_t> frameBuffer;
         int frameW = 0, frameH = 0;
 
-        while (!g_shouldStop && !glfwWindowShouldClose(window)) {
-            glfwPollEvents();
-
+        while (!g_shouldStop) {
             BlackHoleConfig cfg;
             {
                 std::lock_guard<std::mutex> lock(g_configMutex);
                 cfg = g_currentConfig;
             }
 
-            // 空闲模式判定
-            if (cfg.mode == 1) { // 空闲屏保模式
+            if (cfg.mode == 1) {
                 double idle = getSystemIdleSeconds();
                 if (idle < cfg.idleSec) {
-                    // 未达到空闲时间，隐藏并休眠
-                    [nsWindow setAlphaValue:0.0];
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [nsWindow setAlphaValue:0.0];
+                    });
                     std::this_thread::sleep_for(std::chrono::milliseconds(200));
                     continue;
                 } else {
-                    [nsWindow setAlphaValue:1.0];
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [nsWindow setAlphaValue:1.0];
+                    });
                 }
             } else {
-                [nsWindow setAlphaValue:1.0];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [nsWindow setAlphaValue:1.0];
+                });
             }
 
-            // 获取最新屏幕帧并上传
             if (g_captureHelper && [g_captureHelper getLatestFrameWidth:&frameW height:&frameH data:frameBuffer]) {
                 glBindTexture(GL_TEXTURE_2D, desktopTex);
                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, frameW, frameH, 0, GL_RGBA, GL_UNSIGNED_BYTE, frameBuffer.data());
@@ -440,7 +365,6 @@ void main() {
             auto now = std::chrono::steady_clock::now();
             float t = std::chrono::duration<float>(now - startTime).count();
 
-            // 若开启持续吞噬，运行 transport 对流计算
             if (cfg.effect == 1 && transport) {
                 DesktopTransport_Render(transport, mainProgram, desktopTex, fbW, fbH, 0.016);
             }
@@ -463,7 +387,6 @@ void main() {
                 glUniform1i(locLightingEffect, cfg.effect == 1 ? 1 : 0);
             }
 
-            // 预设与参数更新
             int pIdx = (cfg.presetIndex >= 0 && cfg.presetIndex < 16) ? cfg.presetIndex : 0;
             const DiskPreset& p = DEFAULT_PRESETS[pIdx];
 
@@ -475,7 +398,6 @@ void main() {
             if (locStarGain >= 0) glUniform1f(locStarGain, cfg.starGain >= 0 ? cfg.starGain : p.star);
             if (locDiskIncl >= 0) glUniform1f(locDiskIncl, cfg.diskIncl > 0 ? cfg.diskIncl : p.incl);
 
-            // 预设单项直接赋值
             if (locPresetCount >= 0) glUniform1i(locPresetCount, 1);
             if (locPresetTemp >= 0) glUniform1fv(locPresetTemp, 1, &p.temp);
             if (locPresetIncl >= 0) glUniform1fv(locPresetIncl, 1, &p.incl);
@@ -497,7 +419,6 @@ void main() {
 
             glfwSwapBuffers(window);
 
-            // 限制帧率
             int targetFps = cfg.fpsLimit > 0 ? cfg.fpsLimit : 60;
             int sleepMs = 1000 / targetFps;
             std::this_thread::sleep_for(std::chrono::milliseconds(std::max(1, sleepMs - 5)));
@@ -509,30 +430,26 @@ void main() {
         glDeleteVertexArrays(1, &vao);
         glDeleteProgram(mainProgram);
 
-        dispatch_sync(dispatch_get_main_queue(), ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
             if (g_captureHelper) {
                 [g_captureHelper stop];
                 g_captureHelper = nil;
             }
+            glfwDestroyWindow(window);
         });
 
-        glfwDestroyWindow(window);
-        glfwTerminate();
         g_running = false;
     }
 }
 } // namespace
 
-// -------------------------------------------------------------
-// C API 导出实现
-// -------------------------------------------------------------
 extern "C" {
 
 void BlackHole_GetDefaultConfig(BlackHoleConfig* cfg) {
     if (!cfg) return;
-    cfg->mode = 0;              // 常驻桌面
-    cfg->effect = 1;            // 默认开启持续吞噬
-    cfg->presetIndex = 1;       // 默认 Gargantua (星际穿越经典黑洞)
+    cfg->mode = 0;
+    cfg->effect = 1;
+    cfg->presetIndex = 1;
     cfg->holeRadius = -1.0f;
     cfg->diskGain = -1.0f;
     cfg->diskTemp = -1.0f;
@@ -540,10 +457,10 @@ void BlackHole_GetDefaultConfig(BlackHoleConfig* cfg) {
     cfg->speed = -1.0f;
     cfg->starGain = -1.0f;
     cfg->diskIncl = -1.0f;
-    cfg->fpsLimit = 30;         // 30 fps 极度省电且流畅
+    cfg->fpsLimit = 30;
     cfg->followMouse = false;
     cfg->enableRipple = false;
-    cfg->idleSec = 180;         // 3分钟
+    cfg->idleSec = 180;
     cfg->exitOnActivity = true;
 }
 
@@ -556,12 +473,81 @@ bool BlackHole_Start(const BlackHoleConfig* cfg) {
         BlackHole_GetDefaultConfig(&g_currentConfig);
     }
     g_shouldStop = false;
-    g_running = true;
 
+    __block bool initSuccess = false;
+    __block GLFWwindow* win = nullptr;
+    __block int fbW = 0, fbH = 0;
+
+    void (^createBlock)(void) = ^{
+        if (!glfwInit()) {
+            fprintf(stderr, "glfwInit failed on main thread\n");
+            return;
+        }
+
+        NSScreen* screen = [NSScreen mainScreen];
+        NSRect screenRect = [screen frame];
+        CGFloat backingScale = [screen backingScaleFactor];
+        int winW = (int)screenRect.size.width;
+        int winH = (int)screenRect.size.height;
+        fbW = (int)std::lround(screenRect.size.width * backingScale);
+        fbH = (int)std::lround(screenRect.size.height * backingScale);
+
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+        glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);
+        glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+        glfwWindowHint(GLFW_TRANSPARENT_FRAMEBUFFER, GLFW_TRUE);
+        glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
+        glfwWindowHint(GLFW_FLOATING, GLFW_TRUE);
+        glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
+
+        win = glfwCreateWindow(winW, winH, "BlackHole", nullptr, nullptr);
+        if (!win) {
+            fprintf(stderr, "glfwCreateWindow failed on main thread\n");
+            return;
+        }
+
+        NSWindow* nsWindow = glfwGetCocoaWindow(win);
+        if (nsWindow) {
+            [nsWindow setSharingType:NSWindowSharingNone];
+            [nsWindow setLevel:NSScreenSaverWindowLevel];
+            [nsWindow setCollectionBehavior:
+                NSWindowCollectionBehaviorCanJoinAllSpaces |
+                NSWindowCollectionBehaviorFullScreenAuxiliary |
+                NSWindowCollectionBehaviorStationary |
+                NSWindowCollectionBehaviorIgnoresCycle];
+            [nsWindow setIgnoresMouseEvents:YES];
+            [nsWindow setOpaque:NO];
+            [nsWindow setBackgroundColor:[NSColor clearColor]];
+            [nsWindow setFrame:screenRect display:YES];
+            [nsWindow orderFrontRegardless];
+        }
+
+        glfwMakeContextCurrent(nullptr);
+        initSuccess = true;
+    };
+
+    if ([NSThread isMainThread]) {
+        createBlock();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), createBlock);
+    }
+
+    if (!initSuccess || !win) {
+        return false;
+    }
+
+    g_running = true;
     if (g_renderThread.joinable()) {
         g_renderThread.join();
     }
-    g_renderThread = std::thread(renderLoop);
+    GLFWwindow* capturedWin = win;
+    int capturedW = fbW;
+    int capturedH = fbH;
+    g_renderThread = std::thread([capturedWin, capturedW, capturedH]() {
+        renderLoop(capturedWin, capturedW, capturedH);
+    });
+
     return true;
 }
 
