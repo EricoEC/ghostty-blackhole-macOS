@@ -19,7 +19,7 @@
   - **引力透镜**：桌面背景在黑洞周围发生光学弯曲，纯净通透。
   - **持续吞噬（Screen Swallow）**：桌面画面像素被连续对流撕裂吸入吸积盘与事件视界。
 - 🍎 **原生 SwiftUI 菜单栏架构**：
-  - 仅约 **1.8 MB** 体积，无冗余庞大运行库，超低 CPU/GPU 与内存开销。
+  - 通用安装包支持 Apple Silicon 和 Intel，无需安装额外的运行库。
   - 常驻顶部菜单栏，随时调节黑洞视界半径、吸积辉光、旋流速度与节能帧率。
 - 🎨 **16 种经典预设即时切换**：包括 Gargantua（星际穿越）、Inferno、Azure Spiral、Top-down Galaxy、Quasar 等。
 - 🖥️ **双重运行形态**：
@@ -32,22 +32,21 @@
 
 1. 前往 [Releases](https://github.com/EricoEC/ghostty-blackhole-macOS/releases) 下载最新的 `BlackHole-v1.0-macOS.dmg`。
 2. 打开 DMG 文件，将 **BlackHole.app** 拖入 **Applications（应用程序）** 文件夹。
-3. 打开程序后，点击顶部状态栏的黑洞图标即可展开控制面板。
+3. 打开程序后，从菜单栏控制面板授权，再手动开启黑洞。启动默认关闭。
 
 > **首次运行权限说明**：
 > macOS 要求屏幕捕获类工具获得“屏幕与系统音频录制”权限以读取桌面背景画面。
-> 首次启动时若弹出权限请求，请在「系统设置」→「隐私与安全性」→「屏幕录制」中勾选允许 **BlackHole**。
+> 点击「请求授权」或「打开系统设置」，在「隐私与安全性」→「屏幕录制」中允许 **BlackHole**。如系统提示重新打开应用，退出后再打开。
+>
+> 可在控制面板关闭效果或退出程序。系统成功注册快捷键时，按 **⌘⇧Esc** 可从其他应用中立即停止黑洞。
 
 ---
 
 ## 🛠️ 开发者构建
 
-系统要求：macOS 12.3+、Xcode 命令行工具 (`xcode-select --install`)、Homebrew 已安装 `glfw`：
+系统要求为 macOS 12.3+ 和 Xcode 命令行工具（`xcode-select --install`）。
 
 ```bash
-# 安装 glfw 依赖
-brew install glfw
-
 # 一键编译并生成 DMG 安装包
 ./package_dmg.sh
 ```

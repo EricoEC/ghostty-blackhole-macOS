@@ -24,20 +24,25 @@ void main() {
 }
 )GLSL";
 
-GLuint compile(GLenum type, const char* source) {
+GLuint compile(GLenum type, const char* source, FILE* log) {
     GLuint shader = glCreateShader(type);
     glShaderSource(shader, 1, &source, nullptr);
     glCompileShader(shader);
     GLint ok = GL_FALSE;
     glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
     if (!ok) {
+        if (log) {
+            char message[2048] = {};
+            glGetShaderInfoLog(shader, sizeof(message), nullptr, message);
+            std::fprintf(log, "[Transport] Shader compile failed: %s\n", message);
+        }
         glDeleteShader(shader);
         return 0;
     }
     return shader;
 }
 
-GLuint link(GLuint vs, GLuint fs) {
+GLuint link(GLuint vs, GLuint fs, FILE* log) {
     GLuint program = glCreateProgram();
     glAttachShader(program, vs);
     glAttachShader(program, fs);
@@ -47,21 +52,26 @@ GLuint link(GLuint vs, GLuint fs) {
     glDeleteShader(vs);
     glDeleteShader(fs);
     if (!ok) {
+        if (log) {
+            char message[2048] = {};
+            glGetProgramInfoLog(program, sizeof(message), nullptr, message);
+            std::fprintf(log, "[Transport] Program link failed: %s\n", message);
+        }
         glDeleteProgram(program);
         return 0;
     }
     return program;
 }
 
-GLuint program(const char* vsSource, const char* fsSource) {
-    GLuint vs = compile(GL_VERTEX_SHADER, vsSource);
-    GLuint fs = compile(GL_FRAGMENT_SHADER, fsSource);
+GLuint program(const char* vsSource, const char* fsSource, FILE* log) {
+    GLuint vs = compile(GL_VERTEX_SHADER, vsSource, log);
+    GLuint fs = compile(GL_FRAGMENT_SHADER, fsSource, log);
     if (!vs || !fs) {
         if (vs) glDeleteShader(vs);
         if (fs) glDeleteShader(fs);
         return 0;
     }
-    return link(vs, fs);
+    return link(vs, fs, log);
 }
 
 void sampler(GLuint program, const char* name, int unit, GLuint texture) {
@@ -124,11 +134,19 @@ DesktopTransport* DesktopTransport_Create(int width, int height, FILE* log) {
     std::string meshSource = readSource("shaders/desktop_transport_mesh.glsl");
     std::string fragSource = readSource("shaders/desktop_transport_fragment.glsl");
 
+    const std::string palette = readSource("shaders/consumption_palette.glsl");
+    const auto versionEnd = fragSource.find('\n');
     if (!stepSource.empty()) {
-        f->step = program(fullscreen, stepSource.c_str());
+        f->step = program(fullscreen, stepSource.c_str(), log);
     }
-    if (!meshSource.empty() && !fragSource.empty()) {
-        f->mesh = program(meshSource.c_str(), fragSource.c_str());
+    if (!meshSource.empty() && !palette.empty() && versionEnd != std::string::npos) {
+        fragSource.insert(versionEnd + 1, palette + "\n");
+        f->mesh = program(meshSource.c_str(), fragSource.c_str(), log);
+    }
+    if (!f->step || !f->mesh) {
+        if (log) std::fprintf(log, "[Transport] Missing or invalid shader resources.\n");
+        DesktopTransport_Destroy(f);
+        return nullptr;
     }
 
     glGenVertexArrays(1, &f->vao);
@@ -152,7 +170,7 @@ DesktopTransport* DesktopTransport_Create(int width, int height, FILE* log) {
         }
     }
 
-    bool ok = f->step && f->mesh;
+    bool ok = true;
     for (int i = 0; i < 2; ++i) {
         ok = target(f->state[i], f->stateFbo[i], columns + 1, rows + 1, GL_RGBA32F, f->readback.data()) && ok;
     }

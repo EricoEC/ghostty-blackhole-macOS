@@ -27,7 +27,7 @@ typedef struct {
 // 获取默认配置
 void BlackHole_GetDefaultConfig(BlackHoleConfig* cfg);
 
-// 启动渲染器窗口与后台抓屏流
+// 运行状态、启停和参数更新由 AppKit 主线程调用。
 bool BlackHole_Start(const BlackHoleConfig* cfg);
 
 // 运行时动态更新参数
@@ -36,8 +36,16 @@ void BlackHole_UpdateConfig(const BlackHoleConfig* cfg);
 // 停止并关闭渲染窗口
 void BlackHole_Stop(void);
 
-// 查询是否正在运行
-bool BlackHole_IsRunning(void);
+typedef enum {
+    BlackHoleStateStopped,
+    BlackHoleStateStarting,
+    BlackHoleStateRunning,
+    BlackHoleStateStopping,
+} BlackHoleState;
+
+BlackHoleState BlackHole_GetState(void);
+const char* BlackHole_GetError(void);
+double BlackHole_GetIdleSeconds(void);
 
 // 检查是否已授予屏幕录制权限
 bool BlackHole_HasScreenPermission(void);
