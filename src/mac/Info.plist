@@ -24,7 +24,5 @@
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
-    <key>NSScreenCaptureUsageDescription</key>
-    <string>Black Hole 需要屏幕捕获权限以渲染实时的引力透镜和桌面吞噬吸积效果。</string>
 </dict>
 </plist>

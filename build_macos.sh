@@ -1,59 +1,99 @@
 #!/bin/bash
+# Black Hole for macOS 构建脚本：输出 build_mac/BlackHole.app（Apple Silicon + Intel 通用二进制）。
+#   ./build_macos.sh            构建
+#   ./build_macos.sh --install  构建并安装到 /Applications，然后启动
+# 签名：设置 BLACKHOLE_SIGN_IDENTITY 为钥匙串里的代码签名证书名。每次都用同一张证书签名，
+# macOS 才会保留“屏幕与系统音频录制”授权；临时签名（默认）每次构建后都需要重新授权。
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BUILD_DIR="$PROJECT_DIR/build_mac"
-APP_NAME="BlackHole"
-APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
+APP="$BUILD_DIR/BlackHole.app"
 SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
-MIN_MACOS=12.3
+MIN_MACOS=13.0
+SIGN_IDENTITY="${BLACKHOLE_SIGN_IDENTITY:--}"
 
-echo "=== Building BlackHole for macOS (Apple Silicon & Intel) ==="
+CXXFLAGS=(-std=c++17 -O2 -Wall -Wno-deprecated-declarations -Wno-four-char-constants -DGL_SILENCE_DEPRECATION
+          -I"$PROJECT_DIR/src/compat" -I"$PROJECT_DIR/src/common" -I"$PROJECT_DIR/src/renderer")
+RENDERER_SOURCES=(
+    src/common/fragment_shader_builder.cpp
+    src/common/movement_settings.cpp
+    src/common/bloom_renderer.cpp
+    src/common/desktop_transport.cpp
+    src/common/config_io.cpp
+    src/renderer/frame_limiter_mac.cpp
+    src/renderer/mac_gl.mm
+    src/renderer/capture_sck.mm
+    src/renderer/gl_texture_mac.mm
+    src/renderer/formula_texture_mac.mm
+    src/renderer/main_mac.mm
+)
+APP_SOURCES=(
+    src/app/BlackHoleApp.swift
+    src/app/BlackHoleMenuView.swift
+    src/app/ConfigStore.swift
+    src/app/IdleDetector.swift
+    src/app/RendererController.swift
+)
+
+echo "=== Building Black Hole for macOS ==="
 for arch in arm64 x86_64; do
-    ARCH_DIR="$BUILD_DIR/$arch"
     TARGET="$arch-apple-macos$MIN_MACOS"
-    mkdir -p "$ARCH_DIR"
+    OBJ_DIR="$BUILD_DIR/$arch"
+    mkdir -p "$OBJ_DIR"
+    objects=()
+    echo "-- renderer ($arch)"
+    for source in "${RENDERER_SOURCES[@]}"; do
+        object="$OBJ_DIR/$(basename "${source%.*}").o"
+        extra=""
+        [[ "$source" == *.mm ]] && extra="-fobjc-arc"
+        clang++ -target "$TARGET" -isysroot "$SDK_PATH" "${CXXFLAGS[@]}" ${extra} \
+            -c "$PROJECT_DIR/$source" -o "$object"
+        objects+=("$object")
+    done
+    clang++ -target "$TARGET" -isysroot "$SDK_PATH" "${objects[@]}" -o "$OBJ_DIR/blackhole-renderer" \
+        -framework Cocoa -framework OpenGL -framework ScreenCaptureKit -framework CoreMedia \
+        -framework CoreVideo -framework IOSurface -framework CoreText -framework Carbon
 
-    echo "1. Compiling C++ and Objective-C++ core ($arch)..."
-    clang++ -target "$TARGET" -isysroot "$SDK_PATH" -O3 -std=c++17 \
-        -c "$PROJECT_DIR/src/fragment_shader_builder.cpp" -o "$ARCH_DIR/fragment_shader_builder.o"
-    clang++ -target "$TARGET" -isysroot "$SDK_PATH" -O3 -std=c++17 \
-        -c "$PROJECT_DIR/src/mac/desktop_transport_mac.cpp" -o "$ARCH_DIR/desktop_transport_mac.o"
-    clang++ -target "$TARGET" -isysroot "$SDK_PATH" -O3 -std=c++17 -fobjc-arc \
-        -c "$PROJECT_DIR/src/mac/BlackHoleEngine.mm" -o "$ARCH_DIR/BlackHoleEngine.o"
-
-    echo "2. Compiling Swift application and linking ($arch)..."
-    swiftc -target "$TARGET" -sdk "$SDK_PATH" -O -parse-as-library \
-        -import-objc-header "$PROJECT_DIR/src/mac/BlackHole-Bridging-Header.h" \
-        "$PROJECT_DIR/src/mac/BlackHoleApp.swift" \
-        "$ARCH_DIR/fragment_shader_builder.o" \
-        "$ARCH_DIR/desktop_transport_mac.o" \
-        "$ARCH_DIR/BlackHoleEngine.o" \
-        -lc++ \
-        -framework AppKit \
-        -framework Carbon \
-        -framework SwiftUI \
-        -framework OpenGL \
-        -framework ScreenCaptureKit \
-        -framework CoreMedia \
-        -framework CoreVideo \
-        -framework CoreGraphics \
-        -o "$ARCH_DIR/BlackHole"
+    echo "-- menu bar app ($arch)"
+    app_sources=()
+    for source in "${APP_SOURCES[@]}"; do app_sources+=("$PROJECT_DIR/$source"); done
+    swiftc -target "$TARGET" -sdk "$SDK_PATH" -O -parse-as-library "${app_sources[@]}" \
+        -framework AppKit -framework SwiftUI -framework Carbon -framework ServiceManagement -framework IOKit \
+        -o "$OBJ_DIR/BlackHole"
 done
 
-echo "3. Assembling $APP_NAME.app bundle..."
-rm -rf "$APP_BUNDLE"
-mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
+echo "-- assembling bundle"
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+lipo -create "$BUILD_DIR/arm64/BlackHole" "$BUILD_DIR/x86_64/BlackHole" -output "$APP/Contents/MacOS/BlackHole"
+lipo -create "$BUILD_DIR/arm64/blackhole-renderer" "$BUILD_DIR/x86_64/blackhole-renderer" \
+    -output "$APP/Contents/MacOS/blackhole-renderer"
+cp "$PROJECT_DIR/src/app/Info.plist" "$APP/Contents/Info.plist"
+cp "$PROJECT_DIR/src/app/AppIcon.icns" "$APP/Contents/Resources/"
+cp "$PROJECT_DIR/Resources/blackhole.glsl" "$PROJECT_DIR/Resources/blackhole_presets.txt" \
+   "$PROJECT_DIR/Resources/blackhole_advanced.txt" "$APP/Contents/Resources/"
+cp -R "$PROJECT_DIR/Resources/shaders" "$APP/Contents/Resources/"
 
-lipo -create "$BUILD_DIR/arm64/BlackHole" "$BUILD_DIR/x86_64/BlackHole" \
-    -output "$APP_BUNDLE/Contents/MacOS/BlackHole"
-cp "$PROJECT_DIR/src/mac/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
-cp "$PROJECT_DIR/src/mac/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
-cp "$PROJECT_DIR/blackhole.glsl" "$PROJECT_DIR/blackhole_presets.txt" "$APP_BUNDLE/Contents/Resources/"
-cp -R "$PROJECT_DIR/shaders" "$APP_BUNDLE/Contents/Resources/"
+echo "-- signing ($SIGN_IDENTITY)"
+find "$APP" -name ".DS_Store" -delete 2>/dev/null || true
+find "$APP" -name "._*" -delete 2>/dev/null || true
+dot_clean "$APP" 2>/dev/null || true
+xattr -cr "$APP"
+codesign --force --options runtime --sign "$SIGN_IDENTITY" "$APP/Contents/MacOS/blackhole-renderer"
+codesign --force --options runtime --sign "$SIGN_IDENTITY" "$APP"
+codesign --verify --strict "$APP"
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+    echo "注意：当前为临时签名，安装新构建后需要在系统设置中重新允许屏幕录制。"
+fi
+echo "=== Build Complete: $APP ==="
 
-echo "4. Codesigning bundle..."
-codesign --force --sign - "$APP_BUNDLE"
-codesign --verify --strict "$APP_BUNDLE"
-
-echo "=== Build Complete: $APP_BUNDLE ==="
+if [[ "${1:-}" == "--install" ]]; then
+    pkill -x BlackHole 2>/dev/null || true
+    pkill -x blackhole-renderer 2>/dev/null || true
+    sleep 1
+    rm -rf /Applications/BlackHole.app
+    ditto "$APP" /Applications/BlackHole.app
+    open /Applications/BlackHole.app
+    echo "=== Installed to /Applications/BlackHole.app ==="
+fi

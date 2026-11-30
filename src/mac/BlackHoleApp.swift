@@ -13,7 +13,7 @@ struct BlackHoleMainApp {
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
-        app.setActivationPolicy(.accessory) // 菜单栏桌宠应用，不在 Dock 显示大图标
+        app.setActivationPolicy(.accessory) // 菜单栏桌宠应用，不在 Dock 显示
         withExtendedLifetime(delegate) { app.run() }
     }
 }
@@ -21,16 +21,14 @@ struct BlackHoleMainApp {
 @MainActor
 final class BlackHoleControls: ObservableObject {
     @Published private(set) var enabled = false
-    @Published private(set) var hasPermission = false
+    @Published private(set) var isRendering = false
     @Published private(set) var status: String?
     @Published private(set) var hasEmergencyShortcut = false
 
     private var config = BlackHoleConfig()
-    private var waitingForPermission = false
 
     init() {
         BlackHole_GetDefaultConfig(&config)
-        refreshPermission()
     }
 
     func setEnabled(_ enabled: Bool) {
@@ -38,12 +36,8 @@ final class BlackHoleControls: ObservableObject {
             stop()
             return
         }
-        refreshPermission()
-        guard hasPermission else {
-            setStatus("授权后再开启黑洞。")
-            return
-        }
         self.enabled = true
+        BlackHole_SetVisible(true)
         update()
     }
 
@@ -54,67 +48,56 @@ final class BlackHoleControls: ObservableObject {
 
     func stop(message: String? = nil) {
         enabled = false
+        isRendering = false
         BlackHole_Stop()
         setStatus(message)
     }
 
-    func requestPermission() {
-        waitingForPermission = true
-        let allowed = BlackHole_RequestScreenPermission()
-        refreshPermission()
-        if !allowed && !hasPermission {
-            setStatus("在系统设置中允许 Black Hole。若系统提示重新打开，请先退出程序。")
-        }
+    func hidePet() {
+        BlackHole_SetVisible(false)
+        isRendering = false
     }
 
-    func refreshPermission() {
-        let granted = BlackHole_HasScreenPermission()
-        guard hasPermission != granted else { return }
-        hasPermission = granted
-        if granted && waitingForPermission {
-            waitingForPermission = false
-            setStatus("已获得屏幕录制权限。")
-        }
+    func centerPet() {
+        BlackHole_CenterPet()
+        if enabled { BlackHole_SetVisible(true) }
     }
 
     func enableEmergencyShortcut() {
         hasEmergencyShortcut = true
     }
 
+    func reportSwallowed(_ count: Int) {
+        setStatus(count == 1 ? "吞掉了 1 个文件，已放进废纸篓。" : "吞掉了 \(count) 个文件，已放进废纸篓。")
+    }
+
     func update() {
         guard enabled else { return }
         if let error = BlackHole_GetError() {
-            let message = String(cString: error)
-            refreshPermission()
-            stop(message: message)
+            stop(message: String(cString: error))
             return
         }
 
         let state = BlackHole_GetState()
-        if config.mode == 1 && BlackHole_GetIdleSeconds() < Double(config.idleSec) {
-            if state == BlackHoleStateStarting || state == BlackHoleStateRunning {
-                BlackHole_Stop()
-            }
-            setStatus("等待系统空闲")
-            return
-        }
-
         switch state {
         case BlackHoleStateStopped:
             if BlackHole_Start(&config) {
-                setStatus("正在准备屏幕画面…")
+                setStatus(nil)
             } else {
-                refreshPermission()
                 let message = BlackHole_GetError().map { String(cString: $0) }
-                stop(message: message ?? "黑洞启动失败。")
+                stop(message: message ?? "桌宠启动失败。")
             }
         case BlackHoleStateStarting, BlackHoleStateRunning:
             BlackHole_UpdateConfig(&config)
-            setStatus(state == BlackHoleStateRunning ? nil : "正在准备屏幕画面…")
+            if isRendering != (state == BlackHoleStateRunning) {
+                isRendering = state == BlackHoleStateRunning
+            }
+            if state == BlackHoleStateRunning { setStatus(nil) }
         default:
-            setStatus("正在停止上一次渲染…")
+            break
         }
     }
+
     private func setStatus(_ message: String?) {
         if status != message { status = message }
     }
@@ -124,17 +107,39 @@ final class BlackHoleControls: ObservableObject {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let controls = BlackHoleControls()
     private var statusItem: NSStatusItem?
-    private lazy var panel: NSPanel = {
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 320, height: 460),
-                            styleMask: [.titled, .closable, .utilityWindow],
-                            backing: .buffered, defer: false)
+    private lazy var panel: BlackHolePanel = {
+        let panel = BlackHolePanel(contentRect: NSRect(x: 0, y: 0, width: 372, height: 522),
+                                   styleMask: [.borderless], backing: .buffered, defer: false)
         panel.title = "黑洞桌宠"
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
-        // The controls stay above the effect, below system menus and prompts.
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
         panel.level = .modalPanel
-        panel.contentViewController = NSHostingController(rootView: BlackHoleMenuView(controls: controls))
-        panel.center()
+        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
+
+        let contentBounds = NSRect(origin: .zero, size: panel.frame.size)
+        let host = NSHostingView(rootView: BlackHoleMenuView(controls: controls))
+        host.frame = contentBounds
+        host.autoresizingMask = [.width, .height]
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: contentBounds)
+            glass.cornerRadius = 24
+            glass.contentView = host
+            panel.contentView = glass
+        } else {
+            let material = NSVisualEffectView(frame: contentBounds)
+            material.material = .popover
+            material.blendingMode = .behindWindow
+            material.state = .active
+            material.wantsLayer = true
+            material.layer?.cornerRadius = 24
+            material.layer?.masksToBounds = true
+            host.frame = material.bounds
+            material.addSubview(host)
+            panel.contentView = material
+        }
         return panel
     }()
     private var timer: Timer?
@@ -144,27 +149,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem?.button {
-            button.image = NSImage(systemSymbolName: "circle.circle", accessibilityDescription: "Black Hole")
+            button.image = NSImage(systemSymbolName: "circle.circle", accessibilityDescription: "黑洞桌宠")
             button.action = #selector(togglePanel)
             button.target = self
         }
 
         installQuitMenu()
         installEmergencyShortcut()
+        installStatusMenu()
 
-        let watch = Timer(timeInterval: 0.2, target: self, selector: #selector(update), userInfo: nil, repeats: true)
+        NotificationCenter.default.addObserver(self, selector: #selector(petSwallowed(_:)),
+                                               name: Notification.Name("BlackHolePetDidSwallow"), object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(screensChanged(_:)),
+                                               name: NSApplication.didChangeScreenParametersNotification, object: nil)
+
+        let watch = Timer(timeInterval: 0.3, target: self, selector: #selector(update), userInfo: nil, repeats: true)
         RunLoop.main.add(watch, forMode: .common)
         timer = watch
 
-        let workspace = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
-                     NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.activeSpaceDidChangeNotification] {
-            workspace.addObserver(self, selector: #selector(environmentChanged(_:)), name: name, object: nil)
+        DispatchQueue.main.async {
+            self.showPanel()
+            // 调试/自检入口：BLACKHOLE_AUTOSTART=1 直接亮起桌宠
+            if ProcessInfo.processInfo.environment["BLACKHOLE_AUTOSTART"] != nil {
+                self.panel.orderOut(nil)
+                self.controls.setEnabled(true)
+            }
         }
-        NotificationCenter.default.addObserver(self, selector: #selector(environmentChanged(_:)),
-            name: NSApplication.didChangeScreenParametersNotification, object: nil)
-
-        DispatchQueue.main.async { self.showPanel() }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
@@ -174,37 +184,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
-        controls.stop()
         if let hotKey { UnregisterEventHotKey(hotKey) }
         if let hotKeyHandler { RemoveEventHandler(hotKeyHandler) }
+        controls.stop()
     }
 
     @objc private func update() {
         controls.update()
-        if panel.isVisible { controls.refreshPermission() }
     }
 
-    @objc nonisolated private func environmentChanged(_ notification: Notification) {
-        DispatchQueue.main.async {
-            if self.controls.enabled {
-                self.controls.stop(message: "桌面环境已改变，黑洞已停止。")
-            }
+    @objc private func petSwallowed(_ note: Notification) {
+        let count = (note.userInfo?["count"] as? NSNumber)?.intValue ?? 0
+        controls.reportSwallowed(count)
+        // An absorbed file should also make the pet reappear.
+        if !controls.enabled {
+            controls.setEnabled(true)
         }
     }
 
+    @objc private func screensChanged(_ note: Notification) {
+        // Nothing to restart: the pet window is repositioned by the engine and
+        // survives display changes. Only make sure it is still owned on screen.
+        controls.centerPet()
+    }
+
     @objc private func togglePanel() {
-        if panel.isKeyWindow { panel.orderOut(nil) }
+        if panel.isVisible { panel.orderOut(nil) }
         else { showPanel() }
     }
 
     private func showPanel() {
-        controls.refreshPermission()
+        if let screen = statusItem?.button?.window?.screen ?? NSScreen.main {
+            let bounds = screen.visibleFrame.insetBy(dx: 8, dy: 6)
+            let width = min(372, bounds.width)
+            let height = min(522, bounds.height)
+            var left = bounds.maxX - width
+            var top = bounds.maxY
+            if let button = statusItem?.button, let window = button.window {
+                let anchor = window.convertToScreen(button.convert(button.bounds, to: nil))
+                // Before the status item joins Control Center it can report a placeholder frame.
+                if anchor.midY >= bounds.maxY - 20, screen.frame.contains(CGPoint(x: anchor.midX, y: anchor.midY)) {
+                    left = max(bounds.minX, min(anchor.midX - width / 2, bounds.maxX - width))
+                    top = min(anchor.minY - 5, bounds.maxY)
+                }
+            }
+            panel.setFrame(NSRect(x: left, y: max(bounds.minY, top - height), width: width, height: height),
+                           display: false)
+        } else {
+            panel.center()
+        }
         if #available(macOS 14.0, *) {
             NSApplication.shared.activate()
         } else {
             NSApplication.shared.activate(ignoringOtherApps: true)
         }
         panel.makeKeyAndOrderFront(nil)
+        if !panel.isVisible { panel.orderFrontRegardless() }
     }
 
     private func installQuitMenu() {
@@ -217,6 +252,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appItem.submenu = appMenu
         menu.addItem(appItem)
         NSApplication.shared.mainMenu = menu
+    }
+
+    private func installStatusMenu() {
+        let menu = NSMenu()
+        menu.addItem(withTitle: "显示 / 隐藏面板", action: #selector(togglePanel), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "桌宠居中", action: #selector(centerPet), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "收起桌宠", action: #selector(hidePet), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        let quit = NSMenuItem(title: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        quit.target = NSApplication.shared
+        menu.addItem(quit)
+        statusItem?.menu = menu
+        if let button = statusItem?.button {
+            button.action = nil
+            button.target = nil
+        }
+    }
+
+    @objc private func centerPet() {
+        controls.centerPet()
+    }
+
+    @objc private func hidePet() {
+        controls.hidePet()
     }
 
     private func installEmergencyShortcut() {
@@ -245,201 +305,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func stopFromShortcut() {
-        if controls.enabled { controls.stop(message: "已通过快捷键停止黑洞。") }
+        if controls.enabled { controls.stop(message: "已通过 ⌘⇧Esc 收起桌宠。") }
     }
 }
 
-struct BlackHoleMenuView: View {
-    @ObservedObject var controls: BlackHoleControls
-    @State private var mode: Int = 0 // 0=常驻, 1=空闲屏保
-    @State private var effect: Int = 0 // 0=透镜, 1=吞噬
-    @State private var selectedPreset: Int = 1 // Gargantua
-    @State private var holeRadius: Double = 0.18
-    @State private var diskGain: Double = 2.2
-    @State private var speed: Double = 5.0
-    @State private var fpsLimit: Int = 30
 
-    let presets: [String] = (0..<16).map { String(cString: BlackHole_GetPresetName(Int32($0))) }
+final class BlackHolePanel: NSPanel {
+    override var canBecomeKey: Bool { true }
 
-    var body: some View {
-        VStack(spacing: 14) {
-            // 头部标题与开关
-            HStack {
-                HStack(spacing: 8) {
-                    Image(systemName: "sparkles")
-                        .foregroundColor(.purple)
-                    Text("黑洞桌宠")
-                        .font(.headline)
-                        .fontWeight(.bold)
-                }
-                Spacer()
-                Toggle("开启黑洞", isOn: Binding(
-                    get: { controls.enabled },
-                    set: { enabled in
-                        if enabled { updateConfig() }
-                        controls.setEnabled(enabled)
-                    }
-                ))
-                .labelsHidden()
-                .toggleStyle(SwitchToggleStyle(tint: .purple))
-            }
-            .padding(.horizontal)
-            .padding(.top, 14)
-
-            Divider()
-
-            if !controls.hasPermission {
-                VStack(alignment: .leading, spacing: 8) {
-                    Label("需要屏幕录制权限才能开启黑洞", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundColor(.orange)
-                    HStack {
-                        Button("请求授权", action: controls.requestPermission)
-                        Button("打开系统设置") {
-                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-                                NSWorkspace.shared.open(url)
-                            }
-                        }
-                    }
-                    .controlSize(.small)
-                }
-                .padding(.horizontal)
-            }
-
-            if let status = controls.status {
-                Text(status)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal)
-            }
-
-            // 模式选择
-            VStack(alignment: .leading, spacing: 6) {
-                Text("运行形态")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                Picker("", selection: $mode) {
-                    Text("常驻桌宠").tag(0)
-                    Text("空闲屏保").tag(1)
-                }
-                .pickerStyle(SegmentedPickerStyle())
-                .onChange(of: mode) { _ in updateConfig() }
-            }
-            .padding(.horizontal)
-
-            // 特效选择
-            VStack(alignment: .leading, spacing: 6) {
-                Text("核心特效")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                Picker("", selection: $effect) {
-                    Text("引力透镜").tag(0)
-                    Text("持续吞噬").tag(1)
-                }
-                .pickerStyle(SegmentedPickerStyle())
-                .onChange(of: effect) { _ in updateConfig() }
-            }
-            .padding(.horizontal)
-
-            // 预设选择
-            VStack(alignment: .leading, spacing: 6) {
-                Text("黑洞外观预设")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                Picker("", selection: $selectedPreset) {
-                    ForEach(0..<presets.count, id: \.self) { idx in
-                        Text(presets[idx]).tag(idx)
-                    }
-                }
-                .pickerStyle(MenuPickerStyle())
-                .onChange(of: selectedPreset) { _ in updateConfig() }
-            }
-            .padding(.horizontal)
-
-            // 参数滑块
-            VStack(spacing: 8) {
-                HStack {
-                    Text("视界半径")
-                        .font(.caption)
-                    Spacer()
-                    Slider(value: $holeRadius, in: 0.05...0.45)
-                        .frame(width: 160)
-                        .onChange(of: holeRadius) { _ in updateConfig() }
-                }
-                HStack {
-                    Text("吸积辉光")
-                        .font(.caption)
-                    Spacer()
-                    Slider(value: $diskGain, in: 0.5...5.0)
-                        .frame(width: 160)
-                        .onChange(of: diskGain) { _ in updateConfig() }
-                }
-                HStack {
-                    Text("旋涡流速")
-                        .font(.caption)
-                    Spacer()
-                    Slider(value: $speed, in: 0.5...10.0)
-                        .frame(width: 160)
-                        .onChange(of: speed) { _ in updateConfig() }
-                }
-                HStack {
-                    Text("帧率限制")
-                        .font(.caption)
-                    Spacer()
-                    Picker("", selection: $fpsLimit) {
-                        Text("30 FPS (节能)").tag(30)
-                        Text("60 FPS (流畅)").tag(60)
-                    }
-                    .pickerStyle(SegmentedPickerStyle())
-                    .frame(width: 160)
-                    .onChange(of: fpsLimit) { _ in updateConfig() }
-                }
-            }
-            .padding(.horizontal)
-
-            Divider()
-
-            // 底部操作栏
-            HStack {
-                Button("关于项目") {
-                    if let url = URL(string: "https://github.com/EricoEC/ghostty-blackhole-macOS") {
-                        NSWorkspace.shared.open(url)
-                    }
-                }
-                .buttonStyle(.plain)
-                .font(.caption)
-                .foregroundColor(.secondary)
-
-                Spacer()
-
-                Button("退出程序") {
-                    NSApplication.shared.terminate(nil)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-            .padding(.horizontal)
-            if controls.hasEmergencyShortcut {
-                Text("⌘⇧Esc 立即停止黑洞")
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
-            }
-        }
-        .padding(.bottom, 12)
-        .frame(width: 320)
-    }
-
-    private func updateConfig() {
-        var cfg = BlackHoleConfig()
-        BlackHole_GetDefaultConfig(&cfg)
-        cfg.mode = Int32(mode)
-        cfg.effect = Int32(effect)
-        cfg.presetIndex = Int32(selectedPreset)
-        cfg.holeRadius = Float(holeRadius)
-        cfg.diskGain = Float(diskGain)
-        cfg.speed = Float(speed)
-        cfg.fpsLimit = Int32(fpsLimit)
-        controls.apply(cfg)
+    override func cancelOperation(_ sender: Any?) {
+        orderOut(sender)
     }
 }

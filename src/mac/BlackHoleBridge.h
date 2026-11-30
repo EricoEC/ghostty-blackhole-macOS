@@ -47,11 +47,11 @@ BlackHoleState BlackHole_GetState(void);
 const char* BlackHole_GetError(void);
 double BlackHole_GetIdleSeconds(void);
 
-// 检查是否已授予屏幕录制权限
-bool BlackHole_HasScreenPermission(void);
+// 显示 / 隐藏桌宠窗口（不销毁渲染器）
+void BlackHole_SetVisible(bool visible);
 
-// 请求屏幕录制权限（唤起系统弹窗或系统设置）
-bool BlackHole_RequestScreenPermission(void);
+// 把桌宠移回主屏底部中央
+void BlackHole_CenterPet(void);
 
 // 获取当前预设名称（0..15）
 const char* BlackHole_GetPresetName(int index);

@@ -3,14 +3,11 @@
 #include <OpenGL/OpenGL.h>
 #include <OpenGL/gl3.h>
 #import <AppKit/AppKit.h>
-#import <CoreGraphics/CoreGraphics.h>
+#import <CoreImage/CoreImage.h>
+#import <QuartzCore/QuartzCore.h>
 #import <Foundation/Foundation.h>
-#import <ScreenCaptureKit/ScreenCaptureKit.h>
-#import <CoreMedia/CoreMedia.h>
-#import <CoreVideo/CoreVideo.h>
 
 #include "BlackHoleBridge.h"
-#include "../desktop_transport.h"
 #include "../fragment_shader_builder.h"
 
 #include <algorithm>
@@ -18,11 +15,14 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 struct DiskPreset {
     float temp, incl, roll, inner, outer, opac, dopp, beam, gain, contr, wind, speed, expo, star;
@@ -57,240 +57,130 @@ static const char* DEFAULT_PRESET_NAMES[16] = {
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
-@interface BlackHoleOverlay : NSWindow
+// ---------------------------------------------------------------------------
+// Pet window
+// ---------------------------------------------------------------------------
+
+@interface BlackHolePetView : NSView <NSDraggingDestination>
+@property (nonatomic, copy) void (^onSwallow)(NSInteger count);
 @end
 
-@implementation BlackHoleOverlay
-- (BOOL)canBecomeKeyWindow { return NO; }
-- (BOOL)canBecomeMainWindow { return NO; }
-@end
-
-@interface ScreenCaptureHelper : NSObject <SCStreamOutput, SCStreamDelegate>
-@property (nonatomic, strong) SCStream *stream; // Main queue only
-@property (nonatomic, copy) void (^onFailure)(const char *);
-@property (nonatomic, readonly) BOOL started;
-- (void)startOnDisplay:(CGDirectDisplayID)displayID width:(int)width height:(int)height;
-- (void)stop;
-- (CVPixelBufferRef)copyNextFrame CF_RETURNS_RETAINED;
-- (Clock::time_point)lastFrameTime;
-@end
-
-@implementation ScreenCaptureHelper {
-    dispatch_queue_t _sampleQueue;
-    BOOL _cancelled;
-    BOOL _started;
-    std::mutex _frameLock;
-    CVPixelBufferRef _frame;
-    Clock::time_point _lastFrame;
-    bool _acceptFrames;
+@implementation BlackHolePetView {
+    BOOL _dropActive;
 }
 
-- (instancetype)init {
-    self = [super init];
-    if (self) {
-        _sampleQueue = dispatch_queue_create("com.erico.blackhole.capture", DISPATCH_QUEUE_SERIAL);
-        _acceptFrames = true;
+- (instancetype)initWithFrame:(NSRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
     }
     return self;
 }
 
-- (BOOL)started { return _started; }
+- (BOOL)isOpaque { return NO; }
 
-- (void)startOnDisplay:(CGDirectDisplayID)displayID width:(int)width height:(int)height {
-    [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO completionHandler:^(SCShareableContent *content, NSError *error) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (self->_cancelled) return;
-
-            SCDisplay *display = nil;
-            for (SCDisplay *candidate in content.displays) {
-                if (candidate.displayID == displayID) {
-                    display = candidate;
-                    break;
-                }
-            }
-            if (error || !display) {
-                NSLog(@"[Capture] Cannot enumerate selected display: %@", error);
-                if (self.onFailure) self.onFailure("无法捕获当前显示器。");
-                return;
-            }
-
-            NSMutableArray<SCRunningApplication *> *excluded = [NSMutableArray array];
-            for (SCRunningApplication *app in content.applications) {
-                if (app.processID == NSProcessInfo.processInfo.processIdentifier) [excluded addObject:app];
-            }
-            if (excluded.count == 0) {
-                if (self.onFailure) self.onFailure("无法排除黑洞窗口，已停止屏幕录制。");
-                return;
-            }
-            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display
-                                                       excludingApplications:excluded exceptingWindows:@[]];
-            SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
-            config.showsCursor = NO;
-            config.width = width;
-            config.height = height;
-            config.pixelFormat = kCVPixelFormatType_32BGRA;
-            config.minimumFrameInterval = CMTimeMake(1, 30);
-            config.queueDepth = 3;
-
-            SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:self];
-            NSError *outputError = nil;
-            if (![stream addStreamOutput:self type:SCStreamOutputTypeScreen
-                      sampleHandlerQueue:self->_sampleQueue error:&outputError]) {
-                NSLog(@"[Capture] Cannot add output: %@", outputError);
-                if (self.onFailure) self.onFailure("无法接收屏幕画面。");
-                return;
-            }
-            self.stream = stream;
-            [stream startCaptureWithCompletionHandler:^(NSError *startError) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    if (self->_cancelled) {
-                        // Stop again if an in-flight start completed after cancellation.
-                        if (!startError) [stream stopCaptureWithCompletionHandler:nil];
-                        return;
-                    }
-                    if (startError) {
-                        NSLog(@"[Capture] Cannot start stream: %@", startError);
-                        if (self.onFailure) self.onFailure("屏幕录制启动失败。请检查授权并重试。");
-                        return;
-                    }
-                    self->_started = YES;
-                });
-            }];
-        });
-    }];
-}
-
-- (void)stop {
-    _cancelled = YES;
-    _started = NO;
-    self.onFailure = nil;
-    {
-        std::lock_guard<std::mutex> lock(_frameLock);
-        _acceptFrames = false;
-        if (_frame) CVPixelBufferRelease(_frame);
-        _frame = nullptr;
-        _lastFrame = {};
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    NSPasteboard *pasteboard = sender.draggingPasteboard;
+    NSArray<NSURL *> *urls = [pasteboard readObjectsForClasses:@[NSURL.class]
+                                                       options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    if (urls.count == 0) return NSDragOperationNone;
+    if (!_dropActive) {
+        _dropActive = YES;
+        [self setNeedsDisplay:YES];
     }
-    SCStream *stream = self.stream;
-    self.stream = nil;
-    [stream stopCaptureWithCompletionHandler:nil];
-    [stream removeStreamOutput:self type:SCStreamOutputTypeScreen error:nil];
+    return NSDragOperationCopy;
 }
 
-- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (self->_cancelled || self.stream != stream) return;
-        NSLog(@"[Capture] Stream interrupted: %@", error);
-        if (self.onFailure) self.onFailure("屏幕录制已中断。");
-    });
-}
-
-- (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type {
-    if (type != SCStreamOutputTypeScreen || !CMSampleBufferIsValid(sample)) return;
-    NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, false);
-    NSNumber *value = attachments.firstObject[SCStreamFrameInfoStatus];
-    if (!value) return;
-    auto status = static_cast<SCFrameStatus>(value.integerValue);
-
-    std::lock_guard<std::mutex> lock(_frameLock);
-    if (!_acceptFrames) return;
-    if (status == SCFrameStatusIdle) {
-        if (_lastFrame != Clock::time_point{}) _lastFrame = Clock::now();
-        return;
+- (void)draggingExited:(id<NSDraggingInfo>)sender {
+    if (_dropActive) {
+        _dropActive = NO;
+        [self setNeedsDisplay:YES];
     }
-    if (status == SCFrameStatusBlank || status == SCFrameStatusSuspended || status == SCFrameStatusStopped) {
-        if (_frame) CVPixelBufferRelease(_frame);
-        _frame = nullptr;
-        _lastFrame = {};
-        return;
+}
+
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender { return YES; }
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    NSArray<NSURL *> *urls = [sender.draggingPasteboard readObjectsForClasses:@[NSURL.class]
+                                                                     options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    _dropActive = NO;
+    [self setNeedsDisplay:YES];
+    if (urls.count == 0) return NO;
+
+    NSInteger swallowed = 0;
+    for (NSURL *url in urls) {
+        NSURL *result = nil;
+        NSError *error = nil;
+        if ([[NSFileManager defaultManager] trashItemAtURL:url resultingItemURL:&result error:&error]) {
+            swallowed += 1;
+        } else {
+            NSLog(@"[Pet] 无法吞入 %@: %@", url.lastPathComponent, error.localizedDescription);
+        }
     }
-    if (status != SCFrameStatusComplete) return;
-    CVPixelBufferRef frame = CMSampleBufferGetImageBuffer(sample);
-    if (!frame || CVPixelBufferGetPixelFormatType(frame) != kCVPixelFormatType_32BGRA) return;
-    if (_frame) CVPixelBufferRelease(_frame);
-    _frame = CVPixelBufferRetain(frame);
-    _lastFrame = Clock::now();
-}
-
-- (CVPixelBufferRef)copyNextFrame {
-    std::lock_guard<std::mutex> lock(_frameLock);
-    CVPixelBufferRef frame = _frame;
-    _frame = nullptr;
-    return frame;
-}
-
-- (Clock::time_point)lastFrameTime {
-    std::lock_guard<std::mutex> lock(_frameLock);
-    return _lastFrame;
+    if (swallowed > 0 && self.onSwallow) self.onSwallow(swallowed);
+    return swallowed > 0;
 }
 @end
 
 namespace {
+
+CALayer *gBackdropLayer = nil;
+CIFilter *gBumpFilter = nil;
+
 struct RenderSession {
-    BlackHoleOverlay *window = nil;
+    BlackHolePetView *view = nil;
+    NSWindow *window = nil;
     NSOpenGLContext *context = nil;
-    ScreenCaptureHelper *capture = nil;
-    dispatch_source_t watchdog = nil;
+    dispatch_source_t watchdog = nil; // Main queue only
     int width = 0;
     int height = 0;
     Clock::time_point launched = Clock::now();
-    Clock::time_point unavailableSince = {};
-    Clock::time_point lastPermissionCheck = {};
     std::atomic<Clock::time_point> lastPresented{};
     std::atomic<bool> stop{false};
+    std::atomic<bool> finished{false};   // render thread has left the GL context
+    std::atomic<bool> presentedOnce{false};
     std::mutex configLock;
     BlackHoleConfig config{};
-    bool visible = false; // Main queue only
+    std::vector<uint8_t> wallpaperPixels; // Main queue writes, render thread uploads
+    std::mutex wallpaperLock;
+    std::atomic<bool> wallpaperDirty{false};
+    std::atomic<bool> wallpaperReady{false};
 };
 
 // Session ownership and window visibility belong to the AppKit main thread.
 std::shared_ptr<RenderSession> g_session;
 const char *g_error = nullptr;
 
+void teardownOnMain(const std::shared_ptr<RenderSession>& session) {
+    if (!session) return;
+    session->stop.exchange(true);
+    if (session->watchdog) {
+        dispatch_source_cancel(session->watchdog);
+        session->watchdog = nil;
+    }
+    if (session->context) {
+        [session->context clearDrawable];
+    }
+    if (session->window) {
+        session->window.contentView = nil;
+        [session->window orderOut:nil];
+        session->window = nil;
+    }
+    session->view = nil;
+    session->context = nil;
+    gBackdropLayer = nil;
+    gBumpFilter = nil;
+}
+
 void stopSession(const std::shared_ptr<RenderSession>& session, const char *error) {
+    if (!session) return;
     if (session->stop.exchange(true)) return;
-    g_error = error;
-    session->window.alphaValue = 0;
+    if (error) g_error = error;
     [session->window orderOut:nil];
-    dispatch_source_cancel(session->watchdog);
-    session->watchdog = nil;
-    [session->capture stop];
 }
 
-bool canPresent(const RenderSession& session, Clock::time_point now) {
-    const auto captured = [session.capture lastFrameTime];
-    const auto presented = session.lastPresented.load();
-    return session.capture.started && captured != Clock::time_point{} && now - captured < 3s &&
-           presented != Clock::time_point{} && now - presented < 2s;
-}
-
-void updateVisibility(const std::shared_ptr<RenderSession>& session, bool show) {
-    if (session->visible == show) return;
-    session->visible = show;
-    session->window.alphaValue = show ? 1 : 0;
-}
-
-void checkSession(const std::shared_ptr<RenderSession>& session) {
-    if (session->stop) return;
-    const auto now = Clock::now();
-    if (now - session->lastPermissionCheck >= 1s) {
-        session->lastPermissionCheck = now;
-        if (!CGPreflightScreenCaptureAccess()) {
-            stopSession(session, "屏幕录制权限已关闭。");
-            return;
-        }
-    }
-    if (canPresent(*session, now)) {
-        session->unavailableSince = {};
-        updateVisibility(session, true);
-        return;
-    }
-    updateVisibility(session, false);
-    if (session->unavailableSince == Clock::time_point{}) session->unavailableSince = now;
-    const bool hadFrame = session->lastPresented.load() != Clock::time_point{};
-    const bool timedOut = hadFrame ? now - session->unavailableSince > 3s : now - session->launched > 12s;
-    if (timedOut) stopSession(session, "屏幕画面或渲染超时，黑洞已停止。");
-}
+// ---------------------------------------------------------------------------
+// Shader helpers
+// ---------------------------------------------------------------------------
 
 GLuint compileShader(GLenum type, const std::string& src) {
     GLuint s = glCreateShader(type);
@@ -300,7 +190,7 @@ GLuint compileShader(GLenum type, const std::string& src) {
     GLint ok = GL_FALSE;
     glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
     if (!ok) {
-        char buf[2048] = {};
+        char buf[4096] = {};
         glGetShaderInfoLog(s, sizeof(buf), nullptr, buf);
         fprintf(stderr, "[GL] Shader compile error: %s\n", buf);
         glDeleteShader(s);
@@ -319,7 +209,7 @@ GLuint linkProgram(GLuint vs, GLuint fs) {
     glDeleteShader(vs);
     glDeleteShader(fs);
     if (!ok) {
-        char buf[2048] = {};
+        char buf[4096] = {};
         glGetProgramInfoLog(p, sizeof(buf), nullptr, buf);
         fprintf(stderr, "[GL] Program link error: %s\n", buf);
         glDeleteProgram(p);
@@ -328,99 +218,39 @@ GLuint linkProgram(GLuint vs, GLuint fs) {
     return p;
 }
 
-const char *prepareWindow(RenderSession& session, NSRect frame) {
-    const NSOpenGLPixelFormatAttribute attributes[] = {
-        NSOpenGLPFAOpenGLProfile, NSOpenGLProfileVersion4_1Core,
-        NSOpenGLPFAAccelerated, NSOpenGLPFADoubleBuffer,
-        NSOpenGLPFAColorSize, 24, NSOpenGLPFAAlphaSize, 8, 0
-    };
-    NSOpenGLPixelFormat *format = [[NSOpenGLPixelFormat alloc] initWithAttributes:attributes];
-    session.context = format ? [[NSOpenGLContext alloc] initWithFormat:format shareContext:nil] : nil;
-    CGLContextObj context = session.context.CGLContextObj;
-    if (!context) {
-        return "无法建立 OpenGL 图形上下文。";
-    }
-
-    session.window = [[BlackHoleOverlay alloc] initWithContentRect:frame
-                                      styleMask:NSWindowStyleMaskBorderless
-                                        backing:NSBackingStoreBuffered defer:NO];
-    BlackHoleOverlay *window = session.window;
-    window.releasedWhenClosed = NO;
-    window.ignoresMouseEvents = YES;
-    window.opaque = NO;
-    window.hasShadow = NO;
-    window.backgroundColor = NSColor.clearColor;
-    window.alphaValue = 0;
-    window.sharingType = NSWindowSharingNone;
-    window.level = NSFloatingWindowLevel;
-    window.collectionBehavior = NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle;
-
-    // Attach and size the drawable on the main thread before giving the context
-    // to the worker. The worker never calls AppKit or waits for the main queue.
-    [window orderFront:nil];
-    // NSOpenGLView can update its context during AppKit layout. A plain view
-    // keeps those updates out of the worker's rendering lifetime.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    [session.context setView:window.contentView];
-#pragma clang diagnostic pop
-    [session.context update];
-    const GLint transparent = 0;
-    const GLint backingSize[] = {session.width, session.height};
-    if (CGLSetParameter(context, kCGLCPSurfaceOpacity, &transparent) != kCGLNoError ||
-        CGLSetParameter(context, kCGLCPSurfaceBackingSize, backingSize) != kCGLNoError ||
-        CGLEnable(context, kCGLCESurfaceBackingSize) != kCGLNoError) {
-        [session.context clearDrawable];
-        [window close];
-        return "无法配置透明黑洞窗口。";
-    }
-    return nullptr;
-}
-
-bool uploadFrame(GLuint texture, CVPixelBufferRef frame, int expectedWidth, int expectedHeight, bool allocated) {
-    if (CVPixelBufferGetWidth(frame) != static_cast<size_t>(expectedWidth) ||
-        CVPixelBufferGetHeight(frame) != static_cast<size_t>(expectedHeight)) return false;
-    constexpr CVPixelBufferLockFlags flags = kCVPixelBufferLock_ReadOnly;
-    if (CVPixelBufferLockBaseAddress(frame, flags) != kCVReturnSuccess) return false;
-    const void *data = CVPixelBufferGetBaseAddress(frame);
-    size_t stride = CVPixelBufferGetBytesPerRow(frame);
-    const bool valid = data && stride % 4 == 0 && stride >= static_cast<size_t>(expectedWidth) * 4;
-    if (valid) {
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, texture);
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(stride / 4));
-        if (allocated) {
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, expectedWidth, expectedHeight,
-                            GL_BGRA, GL_UNSIGNED_BYTE, data);
-        } else {
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, expectedWidth, expectedHeight, 0,
-                         GL_BGRA, GL_UNSIGNED_BYTE, data);
-        }
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    }
-    CVPixelBufferUnlockBaseAddress(frame, flags);
-    return valid && glGetError() == GL_NO_ERROR;
-}
-
+// The pet draws its own deep-space backdrop instead of reading the screen, so
+// the app never needs Screen Recording permission.
 bool addOverlayMask(std::string& source) {
-    // Keep unmodified desktop pixels live outside the effect. The full-screen
-    // idle mode and the float parameter pass for desktop transport use raw output.
     const std::string entry = "void mainImage(";
     const std::string radius = "float rh = HOLE_RADIUS * sz;";
     const std::string swallow = "        fragColor = vec4(consumptionRender(uv, center, rh, L), 1.0);";
     const std::string output = "mainImage(c, fc); fragColor=c; }";
+    const std::string restExit = "fragColor = texture(iChannel0, uv);\n        return;";
     const auto entryAt = source.find(entry);
     if (entryAt == std::string::npos || source.find(radius) == std::string::npos ||
         source.find(swallow) == std::string::npos || source.find(output) == std::string::npos) return false;
+
     source.insert(entryAt, R"GLSL(
 uniform int uMacDesktopPet = 0;
 float macOverlayAlpha = 1.0;
 float macEffectMask(vec2 uv, vec2 center, float aspect, float radius) {
-    float extent = clamp(radius, 0.045, 0.25);
+    // A desktop pet owns a real window, so the visible disc must contain the
+    // whole accretion disk (which reaches ~3 shadow radii), not just the shadow.
+    float inner = radius * 1.02;
+    float outer = radius * 2.35;
     float distance = length((uv - center) * vec2(aspect, 1.0));
-    return 1.0 - smoothstep(extent, extent * 1.85, distance);
+    return 1.0 - smoothstep(inner, outer, distance);
 }
 )GLSL");
+
+    // A resting hole must not paint an opaque backdrop either.
+    const size_t restAt = source.find(restExit);
+    if (restAt != std::string::npos) {
+        source.replace(restAt, restExit.size(),
+                       "if (uMacDesktopPet != 0) { fragColor = vec4(0.0); return; }\n"
+                       "        fragColor = texture(iChannel0, uv);\n        return;");
+    }
+
     source.insert(source.find(radius) + radius.size(),
                   "\n    if (uMacDesktopPet != 0 && uLightingEffect == 0) {"
                   " macOverlayAlpha = macEffectMask(uv, center, aspect, rh);"
@@ -437,13 +267,392 @@ float macEffectMask(vec2 uv, vec2 center, float aspect, float radius) {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Procedural deep-space backdrop
+// ---------------------------------------------------------------------------
+
+uint32_t rngState = 0x9E3779B9u;
+inline float rnd() {
+    rngState ^= rngState << 13;
+    rngState ^= rngState >> 17;
+    rngState ^= rngState << 5;
+    return (rngState & 0x00FFFFFFu) / 16777215.0f;
+}
+
+std::vector<uint8_t> buildStarfield(int w, int h) {
+    std::vector<float> rgb(size_t(w) * h * 3, 0.0f);
+    // Deep space base: near-black with a faint violet/blue gradient.
+    for (int y = 0; y < h; ++y) {
+        float v = float(y) / float(h - 1);
+        for (int x = 0; x < w; ++x) {
+            float u = float(x) / float(w - 1);
+            float d = std::hypot(u - 0.5f, v - 0.45f) * 1.6f;
+            float glow = std::exp(-d * d * 2.2f);
+            size_t i = (size_t(y) * w + x) * 3;
+            rgb[i + 0] = 0.002f + 0.0035f * glow + 0.0015f * v;
+            rgb[i + 1] = 0.002f + 0.0028f * glow + 0.0022f * (1.0f - v);
+            rgb[i + 2] = 0.004f + 0.0055f * glow + 0.0040f * (1.0f - v);
+        }
+    }
+    // Soft nebulae.
+    rngState = 0x1234567u;
+    for (int n = 0; n < 7; ++n) {
+        float cx = rnd() * w, cy = rnd() * h;
+        float rx = (0.10f + rnd() * 0.22f) * w;
+        float ry = (0.06f + rnd() * 0.16f) * h;
+        float hue = rnd();
+        float tint[3] = {
+            0.35f + 0.45f * hue,
+            0.18f + 0.30f * (1.0f - hue),
+            0.55f + 0.35f * hue,
+        };
+        float amp = 0.006f + rnd() * 0.012f;
+        for (int y = 0; y < h; ++y) {
+            float dy = (y - cy) / ry;
+            for (int x = 0; x < w; ++x) {
+                float dx = (x - cx) / rx;
+                float f = std::exp(-(dx * dx + dy * dy) * 1.6f);
+                if (f < 0.002f) continue;
+                size_t i = (size_t(y) * w + x) * 3;
+                rgb[i + 0] += tint[0] * amp * f;
+                rgb[i + 1] += tint[1] * amp * f;
+                rgb[i + 2] += tint[2] * amp * f;
+            }
+        }
+    }
+    // Stars: mostly faint, a few bright with a soft halo.
+    rngState = 0xB16B00B5u;
+    const int starCount = std::max(600, (w * h) / 2200);
+    for (int s = 0; s < starCount; ++s) {
+        int sx = int(rnd() * w), sy = int(rnd() * h);
+        float mag = std::pow(rnd(), 3.0f);
+        float bright = 0.20f + 0.95f * mag;
+        float temp = rnd();
+        float sr = 0.75f + 0.25f * temp;
+        float sg = 0.80f + 0.15f * temp;
+        float sb = 1.0f;
+        int radius = mag > 0.72f ? 2 : 1;
+        for (int dy = -radius; dy <= radius; ++dy) {
+            for (int dx = -radius; dx <= radius; ++dx) {
+                int px = (sx + dx + w) % w;
+                int py = (sy + dy + h) % h;
+                float falloff = (radius == 2) ? std::exp(-float(dx * dx + dy * dy) * 0.55f) : 1.0f;
+                size_t i = (size_t(py) * w + px) * 3;
+                rgb[i + 0] += sr * bright * falloff;
+                rgb[i + 1] += sg * bright * falloff;
+                rgb[i + 2] += sb * bright * falloff;
+            }
+        }
+    }
+    std::vector<uint8_t> out(size_t(w) * h * 4);
+    for (size_t p = 0, n = size_t(w) * h; p < n; ++p) {
+        for (int c = 0; c < 3; ++c) {
+            float v = rgb[p * 3 + c];
+            v = v / (1.0f + v); // soft roll-off keeps bright stars from clipping hard
+            out[p * 4 + c] = uint8_t(std::clamp(v * 255.0f, 0.0f, 255.0f));
+        }
+        out[p * 4 + 3] = 255;
+    }
+    return out;
+}
+
+GLuint uploadStarfield() {
+    const int w = 1024, h = 1024;
+    std::vector<uint8_t> pixels = buildStarfield(w, h);
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    // Escaping rays sample far outside the sheet; mirroring keeps the field
+    // seamless instead of smearing the border pixels across the window.
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_MIRRORED_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_MIRRORED_REPEAT);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    return tex;
+}
+
+// ---------------------------------------------------------------------------
+// Window setup
+// ---------------------------------------------------------------------------
+
+
+// ---------------------------------------------------------------------------
+// Desktop wallpaper as the lens backdrop
+// ---------------------------------------------------------------------------
+// Reading the wallpaper file needs no privacy grant: the pet never looks at the
+// screen. Cropping the wallpaper to the window's own screen rect means the
+// lensed image lines up with what surrounds the window, so the hole reads as a
+// real puncture in the desktop instead of a sticker.
+bool buildWallpaperPixels(NSRect windowFrame, NSRect screenFrame, NSScreen *screen,
+                          int outW, int outH, std::vector<uint8_t>& out) {
+    if (outW <= 0 || outH <= 0 || screenFrame.size.width <= 0 || screenFrame.size.height <= 0) return false;
+    NSURL *url = [[NSWorkspace sharedWorkspace] desktopImageURLForScreen:screen];
+    if (!url) return false;
+    NSImage *image = [[NSImage alloc] initWithContentsOfURL:url];
+    if (!image) return false;
+    CGImageRef cg = [image CGImageForProposedRect:NULL context:NULL hints:NULL];
+    if (!cg) return false;
+    const size_t imgW = CGImageGetWidth(cg), imgH = CGImageGetHeight(cg);
+    if (imgW < 8 || imgH < 8) return false;
+
+    // macOS draws the wallpaper aspect-filled across the whole screen.
+    const double sw = screenFrame.size.width, sh = screenFrame.size.height;
+    const double scale = std::max(sw / double(imgW), sh / double(imgH));
+    const double drawnW = imgW * scale, drawnH = imgH * scale;
+    const double offX = (sw - drawnW) * 0.5, offY = (sh - drawnH) * 0.5;
+
+    const double wx = windowFrame.origin.x - screenFrame.origin.x;
+    const double wyTop = sh - (windowFrame.origin.y - screenFrame.origin.y) - windowFrame.size.height;
+
+    CGRect src = CGRectMake((wx - offX) / scale, (wyTop - offY) / scale,
+                            windowFrame.size.width / scale, windowFrame.size.height / scale);
+    src.origin.x = std::max(0.0, std::min(src.origin.x, double(imgW) - 1.0));
+    src.origin.y = std::max(0.0, std::min(src.origin.y, double(imgH) - 1.0));
+    src.size.width = std::max(1.0, std::min(src.size.width, double(imgW) - src.origin.x));
+    src.size.height = std::max(1.0, std::min(src.size.height, double(imgH) - src.origin.y));
+
+    CGImageRef cropped = CGImageCreateWithImageInRect(cg, CGRectIntegral(src));
+    if (!cropped) return false;
+
+    out.assign(size_t(outW) * outH * 4, 0);
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(out.data(), outW, outH, 8, size_t(outW) * 4, space,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(space);
+    if (!ctx) { CGImageRelease(cropped); return false; }
+    // Flip so data row 0 is the image top: the shader samples v=0 at the top.
+    CGContextTranslateCTM(ctx, 0, outH);
+    CGContextScaleCTM(ctx, 1, -1);
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, outW, outH), cropped);
+    CGContextRelease(ctx);
+    CGImageRelease(cropped);
+
+    // The lens backdrop must read as deep space, not as a bright wallpaper
+    // poster: dim it and sink the rim into black so the accretion disk and the
+    // photon ring stay the brightest things on screen.
+    const float cx = outW * 0.5f, cy = outH * 0.5f;
+    const float invW = 1.0f / float(std::min(outW, outH));
+    const float dimEnv = getenv("BLACKHOLE_DIM") ? float(atof(getenv("BLACKHOLE_DIM"))) : 0.42f;
+    for (int y = 0; y < outH; ++y) {
+        for (int x = 0; x < outW; ++x) {
+            const float dx = (x + 0.5f - cx) * invW;
+            const float dy = (y + 0.5f - cy) * invW;
+            const float r = std::sqrt(dx * dx + dy * dy) * 2.0f;
+            const float t = std::clamp((r - 0.30f) / 0.55f, 0.0f, 1.0f);
+            const float k = dimEnv * (1.0f - 0.92f * t * t);
+            const size_t i = (size_t(y) * outW + x) * 4;
+            for (int c = 0; c < 3; ++c) {
+                out[i + c] = uint8_t(std::clamp(float(out[i + c]) * k, 0.0f, 255.0f));
+            }
+        }
+    }
+    // A photo wallpaper is low-frequency: lensing it just smears. Sprinkling
+    // real stars on top gives the geodesics something sharp to bend into arcs,
+    // which is what makes the distortion read at all.
+    {
+        uint32_t seed = 0xC0FFEE11u;
+        auto rr = [&seed]() {
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            return (seed & 0x00FFFFFFu) / 16777215.0f;
+        };
+        const int count = std::max(400, (outW * outH) / 900);
+        for (int i = 0; i < count; ++i) {
+            const int x = int(rr() * outW), y = int(rr() * outH);
+            const float mag = std::pow(rr(), 3.2f);
+            const float b = 0.10f + 0.90f * mag;
+            const float warm = rr();
+            const size_t px = (size_t(y) * outW + x) * 4;
+            for (int c = 0; c < 3; ++c) {
+                const float tint = (c == 0) ? (0.80f + 0.20f * warm)
+                                 : (c == 1) ? (0.84f + 0.08f * warm) : 1.0f;
+                out[px + c] = uint8_t(std::clamp(float(out[px + c]) + 255.0f * b * tint, 0.0f, 255.0f));
+            }
+        }
+    }
+    return true;
+}
+
+GLuint uploadWallpaper(const std::vector<uint8_t>& pixels, int w, int h) {
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_MIRRORED_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_MIRRORED_REPEAT);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    return tex;
+}
+
+static NSSize petSize() {
+    const char *env = getenv("BLACKHOLE_PET_SIZE");
+    CGFloat side = env ? atof(env) : 720.0;
+    side = std::clamp(side, 240.0, 900.0);
+    return NSMakeSize(side, side);
+}
+
+static NSScreen *primaryScreen() {
+    // screens.firstObject is the display with the menu bar; mainScreen follows
+    // the key window and can sit on a secondary display.
+    return NSScreen.screens.firstObject ?: NSScreen.mainScreen;
+}
+
+static NSRect defaultPetFrame() {
+    NSScreen *screen = primaryScreen();
+    if (!screen) return NSMakeRect(0, 0, 440, 440);
+    const NSSize size = petSize();
+    const NSRect visible = screen.visibleFrame;
+    return NSMakeRect(NSMidX(visible) - size.width / 2.0,
+                      NSMinY(visible) + 80,
+                      size.width, size.height);
+}
+
+
+// ---------------------------------------------------------------------------
+// Live backdrop distortion (no screen-capture permission required)
+// ---------------------------------------------------------------------------
+void attachBackdrop(NSView *host, NSSize size) {
+    Class backdropClass = NSClassFromString(@"CABackdropLayer");
+    if (!backdropClass) return;
+    CALayer *backdrop = [[backdropClass alloc] init];
+    backdrop.frame = CGRectMake(0, 0, size.width, size.height);
+    backdrop.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+
+    // One bump only dents the backdrop. Compounding pinches with shrinking
+    // radii drives the field toward a 1/r funnel, which is what makes text
+    // stretch into concentric arcs the way a real lens does.
+    const double side = std::min(size.width, size.height);
+    NSMutableArray *chain = [NSMutableArray array];
+    const double radii[] = {0.165, 0.125, 0.090, 0.060, 0.036};
+    for (int i = 0; i < 5; ++i) {
+        CIFilter *f = [CIFilter filterWithName:@"CIBumpDistortion"];
+        if (!f) continue;
+        [f setValue:[CIVector vectorWithX:size.width * 0.5 Y:size.height * 0.5] forKey:kCIInputCenterKey];
+        [f setValue:@(side * radii[i]) forKey:kCIInputRadiusKey];
+        [f setValue:@(-1.0) forKey:kCIInputScaleKey];
+        [chain addObject:f];
+    }
+    backdrop.filters = chain;
+    backdrop.masksToBounds = NO;
+    [host.layer addSublayer:backdrop];
+    gBackdropLayer = backdrop;
+    gBumpFilter = chain.firstObject;
+}
+
+void updateBackdropForWindow(NSWindow *window) {
+    if (!gBackdropLayer || !gBumpFilter) return;
+    const CGFloat w = window.frame.size.width, h = window.frame.size.height;
+    gBackdropLayer.frame = CGRectMake(0, 0, w, h);
+    const double side = std::min(w, h);
+    for (CIFilter *f in gBackdropLayer.filters) {
+        [f setValue:[CIVector vectorWithX:w * 0.5 Y:h * 0.5] forKey:kCIInputCenterKey];
+    }
+    (void)side;
+}
+
+const char *prepareWindow(RenderSession& session, NSRect frame) {
+    const NSOpenGLPixelFormatAttribute attributes[] = {
+        NSOpenGLPFAOpenGLProfile, NSOpenGLProfileVersion4_1Core,
+        NSOpenGLPFAAccelerated, NSOpenGLPFADoubleBuffer,
+        NSOpenGLPFAColorSize, 24, NSOpenGLPFAAlphaSize, 8,
+        NSOpenGLPFADepthSize, 0, 0
+    };
+    NSOpenGLPixelFormat *format = [[NSOpenGLPixelFormat alloc] initWithAttributes:attributes];
+    if (!format) return "无法建立 OpenGL 像素格式。";
+    session.context = [[NSOpenGLContext alloc] initWithFormat:format shareContext:nil];
+    CGLContextObj context = session.context.CGLContextObj;
+    if (!context) return "无法建立 OpenGL 图形上下文。";
+
+    session.window = [[NSWindow alloc] initWithContentRect:frame
+                                                styleMask:NSWindowStyleMaskBorderless
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:NO];
+    NSWindow *window = session.window;
+    window.releasedWhenClosed = NO;
+    window.opaque = NO;
+    window.hasShadow = NO;
+    window.backgroundColor = NSColor.clearColor;
+    window.level = NSFloatingWindowLevel; // a pet floats above app windows
+    window.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                NSWindowCollectionBehaviorStationary |
+                                NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                NSWindowCollectionBehaviorIgnoresCycle;
+    window.ignoresMouseEvents = NO; // drag + file drop need real mouse input
+    window.movableByWindowBackground = YES;
+    window.hidesOnDeactivate = NO;
+    [window setFrameAutosaveName:@"BlackHolePetFrame"];
+    BlackHolePetView *view = [[BlackHolePetView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
+    view.wantsLayer = YES;
+    view.layer.backgroundColor = NSColor.clearColor.CGColor;
+    view.onSwallow = ^(NSInteger count) {
+        if (count > 0) {
+            [[NSNotificationCenter defaultCenter] postNotificationName:@"BlackHolePetDidSwallow"
+                                                                object:nil
+                                                              userInfo:@{@"count": @(count)}];
+        }
+    };
+    session.view = view;
+    window.contentView = view;
+
+    // The compositor hands a CABackdropLayer the pixels actually behind this
+    // window — other apps' text included — with no screen-recording grant. A
+    // bump distortion turns that backdrop into a real gravitational funnel,
+    // which is the whole point of the effect.
+    attachBackdrop(view, frame.size);
+
+    // GL renders only the shadow and the disk, above the distorted backdrop.
+    NSView *glView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
+    glView.wantsLayer = YES;
+    glView.layer.backgroundColor = NSColor.clearColor.CGColor;
+    glView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [view addSubview:glView];
+
+    [window orderFront:nil];
+
+    // A stale autosaved frame must never park the pet off-screen: it has to be
+    // fully inside the visible area and the size must match the current setting.
+    if (NSScreen *scr = primaryScreen()) {
+        NSRect vis = scr.visibleFrame;
+        NSRect f = window.frame;
+        f.size = petSize();
+        if (!NSContainsRect(vis, f)) {
+            f = defaultPetFrame();
+        }
+        f.origin.x = std::clamp(f.origin.x, NSMinX(vis), std::max(NSMinX(vis), NSMaxX(vis) - f.size.width));
+        f.origin.y = std::clamp(f.origin.y, NSMinY(vis), std::max(NSMinY(vis), NSMaxY(vis) - f.size.height));
+        [window setFrame:f display:NO];
+    }
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    [session.context setView:glView];
+#pragma clang diagnostic pop
+    [session.context update];
+
+    const GLint transparent = 0;
+    const GLint backingSize[] = {session.width, session.height};
+    if (CGLSetParameter(context, kCGLCPSurfaceOpacity, &transparent) != kCGLNoError ||
+        CGLSetParameter(context, kCGLCPSurfaceBackingSize, backingSize) != kCGLNoError ||
+        CGLEnable(context, kCGLCESurfaceBackingSize) != kCGLNoError) {
+        return "无法配置透明桌宠窗口。";
+    }
+    return nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Render loop
+// ---------------------------------------------------------------------------
+
 const char *renderFrames(RenderSession& session, CGLContextObj context) {
     const int fbW = session.width;
     const int fbH = session.height;
     std::string fragSource;
     bool consumptionAvail = false;
-    if (!BuildFragmentShader(fragSource, stderr, consumptionAvail, true) ||
-        !consumptionAvail || !addOverlayMask(fragSource)) {
+    if (!BuildFragmentShader(fragSource, stderr, consumptionAvail, true) || !addOverlayMask(fragSource)) {
         return "无法加载黑洞着色器。";
     }
 
@@ -474,17 +683,18 @@ void main() {
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), nullptr);
     glEnableVertexAttribArray(0);
 
-    GLuint desktopTex = 0;
-    glGenTextures(1, &desktopTex);
-    glBindTexture(GL_TEXTURE_2D, desktopTex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
-    DesktopTransport* transport = nullptr;
-    bool desktopReady = false;
-    const char *error = nullptr;
+    const GLuint skyTex = uploadStarfield();
+    GLuint blackTex = 0;
+    {
+        const uint8_t zero[4] = {0, 0, 0, 255};
+        glGenTextures(1, &blackTex);
+        glBindTexture(GL_TEXTURE_2D, blackTex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, zero);
+    }
+    GLuint wallpaperTex = 0;
+    session.wallpaperDirty.store(true);
 
     GLint locRes = glGetUniformLocation(mainProgram, "iResolution");
     GLint locTime = glGetUniformLocation(mainProgram, "iTime");
@@ -519,67 +729,96 @@ void main() {
     GLint locPresetExpo = glGetUniformLocation(mainProgram, "uPresetExpo");
     GLint locPresetStar = glGetUniformLocation(mainProgram, "uPresetStar");
 
+    // Pet-mode calibration: the shader was written for a full-screen canvas, so
+    // pin the hole to the window centre and shrink it to a pet-sized object.
+    GLint locBorn = glGetUniformLocation(mainProgram, "uBornProgress");
+    GLint locFixedSize = glGetUniformLocation(mainProgram, "uFixedSize");
+    GLint locFixedLevel = glGetUniformLocation(mainProgram, "uFixedLevel");
+    GLint locGrowEnabled = glGetUniformLocation(mainProgram, "uGrowEnabled");
+    GLint locInitialSize = glGetUniformLocation(mainProgram, "uInitialSize");
+    GLint locFollowMouse = glGetUniformLocation(mainProgram, "uFollowMouse");
+    GLint locHomeX = glGetUniformLocation(mainProgram, "uHomeX");
+    GLint locHomeY = glGetUniformLocation(mainProgram, "uHomeY");
+    GLint locDistortion = glGetUniformLocation(mainProgram, "uDistortion");
+    GLint locEmergence = glGetUniformLocation(mainProgram, "uEmergenceSizeLimit");
+    GLint locRandPhase = glGetUniformLocation(mainProgram, "uRandPhase");
+
+    const char *dumpPath = getenv("BLACKHOLE_DUMP");
+    int dumpedFrame = -1;
+
+    const float gainScale = getenv("BLACKHOLE_GAIN_SCALE") ? atof(getenv("BLACKHOLE_GAIN_SCALE")) : 0.45f;
+    const float expoScale = getenv("BLACKHOLE_EXPO_SCALE") ? atof(getenv("BLACKHOLE_EXPO_SCALE")) : 0.72f;
+    int presetOverride = getenv("BLACKHOLE_PRESET") ? atoi(getenv("BLACKHOLE_PRESET")) : -1;
     auto startTime = Clock::now();
     auto previousFrame = startTime;
+    int frameIndex = 0;
+    const char *error = nullptr;
+
     while (!session.stop) {
         BlackHoleConfig cfg;
         {
             std::lock_guard<std::mutex> lock(session.configLock);
             cfg = session.config;
         }
-        if (CVPixelBufferRef frame = [session.capture copyNextFrame]) {
-            desktopReady = uploadFrame(desktopTex, frame, fbW, fbH, desktopReady);
-            CVPixelBufferRelease(frame);
-            if (!desktopReady) {
-                error = "无法上传屏幕画面。";
-                break;
-            }
-        }
+
         const auto now = Clock::now();
-        const auto captured = [session.capture lastFrameTime];
-        if (!desktopReady || captured == Clock::time_point{} || now - captured >= 3s) {
-            std::this_thread::sleep_for(16ms);
-            continue;
-        }
-
-        const bool swallow = cfg.effect == 1;
-        if (swallow && !transport) {
-            transport = DesktopTransport_Create(fbW, fbH, stderr);
-            if (!transport) {
-                error = "持续吞噬渲染器初始化失败。";
-                break;
-            }
-        } else if (!swallow && transport) {
-            DesktopTransport_Destroy(transport);
-        }
-
         const float t = std::chrono::duration<float>(now - startTime).count();
         const double elapsed = std::chrono::duration<double>(now - previousFrame).count();
         previousFrame = now;
 
         glUseProgram(mainProgram);
+        glViewport(0, 0, fbW, fbH);
+        glClearColor(0, 0, 0, 0);
+        glClear(GL_COLOR_BUFFER_BIT);
+
         glUniform3f(locRes, static_cast<float>(fbW), static_cast<float>(fbH), 1.0f);
         glUniform1f(locTime, t);
         glUniform1f(locMovement, t);
         glUniform1f(locConsumeTime, t);
-        glUniform1i(locPet, cfg.mode == 0);
-        // This port has no formula lookup texture.
+        glUniform1i(locPet, 1);
         glUniform1i(locFormulaEnabled, 0);
         glUniform1i(locTransportReady, 0);
         glUniform1i(locTransportPhaseReady, 0);
+        if (session.wallpaperDirty.exchange(false) && session.wallpaperReady.load()) {
+            std::lock_guard<std::mutex> lock(session.wallpaperLock);
+            if (wallpaperTex) { glDeleteTextures(1, &wallpaperTex); wallpaperTex = 0; }
+            if (!session.wallpaperPixels.empty()) {
+                wallpaperTex = uploadWallpaper(session.wallpaperPixels, fbW, fbH);
+            }
+        }
         if (locCh0 >= 0) {
             glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, desktopTex);
+            // With a live backdrop layer the shader must paint only the hole:
+            // a black sky keeps the disk and the shadow, everything else stays
+            // transparent so the distorted backdrop shows through.
+            const GLuint sky = gBackdropLayer ? blackTex : (wallpaperTex ? wallpaperTex : skyTex);
+            glBindTexture(GL_TEXTURE_2D, sky);
             glUniform1i(locCh0, 0);
         }
-        if (locLightingEffect >= 0) {
-            glUniform1i(locLightingEffect, cfg.effect == 1 ? 1 : 0);
-        }
+        const int effectMode = getenv("BLACKHOLE_EFFECT") ? atoi(getenv("BLACKHOLE_EFFECT")) : cfg.effect;
+        if (locLightingEffect >= 0) glUniform1i(locLightingEffect, effectMode == 1 ? 1 : 0);
 
-        int pIdx = (cfg.presetIndex >= 0 && cfg.presetIndex < 16) ? cfg.presetIndex : 0;
+        int pIdx = presetOverride >= 0 ? presetOverride : ((cfg.presetIndex >= 0 && cfg.presetIndex < 16) ? cfg.presetIndex : 0);
+        pIdx = std::clamp(pIdx, 0, 15);
         const DiskPreset& p = DEFAULT_PRESETS[pIdx];
 
-        if (locHoleRadius >= 0) glUniform1f(locHoleRadius, cfg.holeRadius > 0 ? cfg.holeRadius : -1.0f);
+        // A pet is a fixed-size object on screen; ignore the fill-the-screen
+        // growth curve and keep the disk comfortably inside the window.
+        // rh = TOKEN_AREA_MAX-derived radius * (HOLE_RADIUS / 0.08), so a dial
+        // of ~0.031 lands the shadow at ~0.155 of the window side.
+        const float petRadius = cfg.holeRadius > 0 ? std::clamp(cfg.holeRadius, 0.012f, 0.028f) : 0.024f;
+        if (locHoleRadius >= 0) glUniform1f(locHoleRadius, petRadius);
+        if (locBorn >= 0) glUniform1f(locBorn, 1.0f);
+        if (locFixedSize >= 0) glUniform1i(locFixedSize, 1);
+        if (locFixedLevel >= 0) glUniform1f(locFixedLevel, 1.0f);
+        if (locGrowEnabled >= 0) glUniform1i(locGrowEnabled, 0);
+        if (locInitialSize >= 0) glUniform1f(locInitialSize, 1.0f);
+        if (locFollowMouse >= 0) glUniform1i(locFollowMouse, 1);
+        if (locHomeX >= 0) glUniform1f(locHomeX, 0.5f);
+        if (locHomeY >= 0) glUniform1f(locHomeY, 0.5f);
+        if (locDistortion >= 0) glUniform1f(locDistortion, 1.0f);
+        if (locEmergence >= 0) glUniform1i(locEmergence, 0);
+        if (locRandPhase >= 0) glUniform1f(locRandPhase, 0.0f);
         if (locDiskGain >= 0) glUniform1f(locDiskGain, cfg.diskGain > 0 ? cfg.diskGain : p.gain);
         if (locDiskTemp >= 0) glUniform1f(locDiskTemp, cfg.diskTemp > 0 ? cfg.diskTemp : p.temp);
         if (locExposure >= 0) glUniform1f(locExposure, cfg.exposure > 0 ? cfg.exposure : p.expo);
@@ -596,19 +835,15 @@ void main() {
         if (locPresetOpac >= 0) glUniform1fv(locPresetOpac, 1, &p.opac);
         if (locPresetDopp >= 0) glUniform1fv(locPresetDopp, 1, &p.dopp);
         if (locPresetBeam >= 0) glUniform1fv(locPresetBeam, 1, &p.beam);
-        if (locPresetGain >= 0) glUniform1fv(locPresetGain, 1, &p.gain);
+        const float petGain = p.gain * gainScale;
+        const float petExpo = p.expo * expoScale;
+        if (locPresetGain >= 0) glUniform1fv(locPresetGain, 1, &petGain);
         if (locPresetContr >= 0) glUniform1fv(locPresetContr, 1, &p.contr);
         if (locPresetWind >= 0) glUniform1fv(locPresetWind, 1, &p.wind);
         if (locPresetSpd >= 0) glUniform1fv(locPresetSpd, 1, &p.speed);
-        if (locPresetExpo >= 0) glUniform1fv(locPresetExpo, 1, &p.expo);
+        if (locPresetExpo >= 0) glUniform1fv(locPresetExpo, 1, &petExpo);
         if (locPresetStar >= 0) glUniform1fv(locPresetStar, 1, &p.star);
 
-        if (transport && !DesktopTransport_Render(transport, mainProgram, desktopTex, fbW, fbH, elapsed)) {
-            error = "持续吞噬渲染失败。";
-            break;
-        }
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        glViewport(0, 0, fbW, fbH);
         glBindVertexArray(vao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
         const GLenum drawError = glGetError();
@@ -619,13 +854,49 @@ void main() {
             break;
         }
         session.lastPresented.store(Clock::now());
+        session.presentedOnce.store(true);
 
-        const int targetFps = std::clamp(cfg.fpsLimit, 15, 60);
+        if (dumpPath) {
+            const int wanted = getenv("BLACKHOLE_DUMP_FRAME") ? atoi(getenv("BLACKHOLE_DUMP_FRAME")) : 45;
+            if (dumpedFrame < 0 && std::abs(frameIndex - wanted) <= 1) {
+                std::vector<uint8_t> px(size_t(fbW) * fbH * 4);
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                glReadPixels(0, 0, fbW, fbH, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+                std::string png = std::string(dumpPath);
+                FILE *f = fopen(png.c_str(), "wb");
+                if (f) {
+                    // 32-bit BMP: no dependency on an image library, straight from GL.
+                    const int rowBytes = fbW * 4;
+                    const int imageSize = rowBytes * fbH;
+                    const int fileSize = 54 + imageSize;
+                    uint8_t header[54] = {};
+                    header[0] = 'B'; header[1] = 'M';
+                    memcpy(header + 2, &fileSize, 4);
+                    const int offset = 54; memcpy(header + 10, &offset, 4);
+                    const int dib = 40; memcpy(header + 14, &dib, 4);
+                    memcpy(header + 18, &fbW, 4);
+                    memcpy(header + 22, &fbH, 4);
+                    const uint16_t planes = 1, bpp = 32; memcpy(header + 26, &planes, 2); memcpy(header + 28, &bpp, 2);
+                    memcpy(header + 34, &imageSize, 4);
+                    fwrite(header, 1, 54, f);
+                    for (int y = fbH - 1; y >= 0; --y) {
+                        fwrite(px.data() + size_t(y) * rowBytes, 1, rowBytes, f);
+                    }
+                    fclose(f);
+                }
+                dumpedFrame = frameIndex;
+                fprintf(stderr, "[GL] dumped frame %d to %s\n", frameIndex, dumpPath);
+            }
+        }
+        frameIndex += 1;
+
+        const int targetFps = std::clamp(cfg.fpsLimit > 0 ? cfg.fpsLimit : 30, 15, 60);
         std::this_thread::sleep_until(now + std::chrono::microseconds(1000000 / targetFps));
     }
 
-    if (transport) DesktopTransport_Destroy(transport);
-    glDeleteTextures(1, &desktopTex);
+    if (blackTex) glDeleteTextures(1, &blackTex);
+    if (wallpaperTex) glDeleteTextures(1, &wallpaperTex);
+    glDeleteTextures(1, &skyTex);
     glDeleteBuffers(1, &vbo);
     glDeleteVertexArrays(1, &vao);
     glDeleteProgram(mainProgram);
@@ -644,24 +915,31 @@ void renderLoop(const std::shared_ptr<RenderSession>& session, CGLContextObj con
             }
             CGLSetCurrentContext(nullptr);
         }
+        session->finished.store(true);
 
+        // One cleanup path only. The block captures a raw pointer-free snapshot
+        // so a concurrent stop cannot leave us with a dangling window.
         dispatch_async(dispatch_get_main_queue(), ^{
+            auto active = g_session;
+            if (!active || active != session) { return; }
             stopSession(session, error);
-            [session->context clearDrawable];
-            [session->window close];
+            teardownOnMain(session);
             g_session.reset();
         });
     }
 }
+
 } // namespace
 
 extern "C" {
 
+NSString * const BlackHolePetDidSwallowFiles = @"BlackHolePetDidSwallow";
+
 void BlackHole_GetDefaultConfig(BlackHoleConfig* cfg) {
     if (!cfg) return;
-    cfg->mode = 0;
-    cfg->effect = 0;
-    cfg->presetIndex = 1;
+    cfg->mode = 0;          // 桌宠常驻
+    cfg->effect = 1;        // 持续吞噬（壁纸输运）
+    cfg->presetIndex = 3;   // Face-on Ember
     cfg->holeRadius = -1.0f;
     cfg->diskGain = -1.0f;
     cfg->diskTemp = -1.0f;
@@ -673,61 +951,81 @@ void BlackHole_GetDefaultConfig(BlackHoleConfig* cfg) {
     cfg->followMouse = false;
     cfg->enableRipple = false;
     cfg->idleSec = 180;
-    cfg->exitOnActivity = true;
+    cfg->exitOnActivity = false;
 }
 
 bool BlackHole_Start(const BlackHoleConfig* cfg) {
     if (g_session) return !g_session->stop;
     g_error = nullptr;
-    if (!BlackHole_HasScreenPermission()) {
-        g_error = "请先允许屏幕录制，再开启黑洞。";
-        return false;
-    }
-
-    const CGDirectDisplayID displayID = CGMainDisplayID();
-    NSScreen *screen = nil;
-    for (NSScreen *candidate in NSScreen.screens) {
-        if ([candidate.deviceDescription[@"NSScreenNumber"] unsignedIntValue] == displayID) {
-            screen = candidate;
-            break;
-        }
-    }
-    if (!screen || NSIsEmptyRect(screen.frame)) {
-        g_error = "未找到主显示器。";
-        return false;
-    }
 
     auto session = std::make_shared<RenderSession>();
     if (cfg) session->config = *cfg;
     else BlackHole_GetDefaultConfig(&session->config);
-    // Bound shader and capture cost even on Retina and very large displays.
-    const NSRect frame = screen.frame;
-    const double scale = std::min({1.0, 1920.0 / frame.size.width, 1080.0 / frame.size.height});
-    session->width = std::max(1, static_cast<int>(std::lround(frame.size.width * scale)));
-    session->height = std::max(1, static_cast<int>(std::lround(frame.size.height * scale)));
 
-    if (const char *error = prepareWindow(*session, frame)) {
+    const NSScreen *screen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+    const CGFloat scale = screen ? std::min<CGFloat>(screen.backingScaleFactor, 2.0) : 1.0;
+    const NSSize size = petSize();
+    session->width = std::max(1, static_cast<int>(std::lround(size.width * scale)));
+    session->height = std::max(1, static_cast<int>(std::lround(size.height * scale)));
+
+    if (const char *error = prepareWindow(*session, defaultPetFrame())) {
+        teardownOnMain(session);
         g_error = error;
         return false;
     }
     CGLContextObj context = session->context.CGLContextObj;
 
     g_session = session;
-    session->capture = [[ScreenCaptureHelper alloc] init];
-    std::weak_ptr<RenderSession> weakSession = session;
-    session->capture.onFailure = ^(const char *error) {
-        if (auto captureSession = weakSession.lock()) stopSession(captureSession, error);
-    };
-    session->watchdog = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-    dispatch_source_set_timer(session->watchdog, DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);
-    dispatch_source_set_event_handler(session->watchdog, ^{
-        if (auto activeSession = weakSession.lock()) checkSession(activeSession);
-    });
-    dispatch_resume(session->watchdog);
 
-    // A regular window or the status item may have no on-screen window when
-    // idle starts. Order the alpha-zero overlay before enumerating shareable apps.
-    [session->capture startOnDisplay:displayID width:session->width height:session->height];
+    {
+        std::vector<uint8_t> pixels;
+        const NSScreen *target = session->window.screen ?: screen;
+        if (target && buildWallpaperPixels(session->window.frame, target.frame,
+                                           const_cast<NSScreen *>(target),
+                                           session->width, session->height, pixels)) {
+            std::lock_guard<std::mutex> lock(session->wallpaperLock);
+            session->wallpaperPixels = std::move(pixels);
+            session->wallpaperReady.store(true);
+        }
+    }
+
+    // The lens backdrop must follow the window: moving the pet re-crops the
+    // wallpaper for the new screen rect, so the distorsion stays aligned.
+    [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowDidMoveNotification
+                                                      object:session->window
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification *note) {
+        auto active = g_session;
+        if (!active || !active->window) return;
+        NSScreen *scr = active->window.screen ?: NSScreen.mainScreen;
+        if (!scr) return;
+        std::vector<uint8_t> pixels;
+        if (buildWallpaperPixels(active->window.frame, scr.frame, scr, active->width, active->height, pixels)) {
+            std::lock_guard<std::mutex> lock(active->wallpaperLock);
+            active->wallpaperPixels = std::move(pixels);
+            active->wallpaperReady.store(true);
+            active->wallpaperDirty.store(true);
+        }
+    }];
+
+    // Keep the pet on screen when displays change.
+    NSWindow *window = session->window;
+    [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification *note) {
+        auto active = g_session;
+        if (!active || !active->window) return;
+        NSRect frame = active->window.frame;
+        NSScreen *target = active->window.screen ?: NSScreen.mainScreen;
+        if (!target) return;
+        NSRect visible = target.visibleFrame;
+        frame.origin.x = std::clamp(frame.origin.x, NSMinX(visible), std::max(NSMinX(visible), NSMaxX(visible) - frame.size.width));
+        frame.origin.y = std::clamp(frame.origin.y, NSMinY(visible), std::max(NSMinY(visible), NSMaxY(visible) - frame.size.height));
+        [active->window setFrame:frame display:NO];
+    }];
+    (void)window;
+
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         renderLoop(session, context);
     });
@@ -741,40 +1039,52 @@ void BlackHole_UpdateConfig(const BlackHoleConfig* cfg) {
 }
 
 void BlackHole_Stop(void) {
-    if (g_session) stopSession(g_session, nullptr);
+    if (!g_session) return;
+    auto session = g_session;
+    stopSession(session, nullptr);
+    // Releasing the CGL context under a running render thread crashes inside
+    // glDeleteTextures, so give the loop a bounded chance to leave first.
+    for (int i = 0; i < 400 && !session->finished.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    teardownOnMain(session);
+    g_session.reset();
     g_error = nullptr;
+}
+
+void BlackHole_SetVisible(bool visible) {
+    if (!g_session || !g_session->window) return;
+    if (visible) [g_session->window orderFront:nil];
+    else [g_session->window orderOut:nil];
+}
+
+void BlackHole_CenterPet(void) {
+    if (!g_session || !g_session->window) return;
+    NSScreen *screen = g_session->window.screen ?: NSScreen.mainScreen;
+    if (!screen) return;
+    NSRect visible = screen.visibleFrame;
+    NSRect frame = g_session->window.frame;
+    frame.origin.x = NSMidX(visible) - frame.size.width / 2.0;
+    frame.origin.y = NSMinY(visible) + 80;
+    [g_session->window setFrame:frame display:YES];
+    [g_session->window saveFrameUsingName:@"BlackHolePetFrame"];
 }
 
 BlackHoleState BlackHole_GetState(void) {
     if (!g_session) return BlackHoleStateStopped;
     if (g_session->stop) return BlackHoleStateStopping;
-    return canPresent(*g_session, Clock::now()) ? BlackHoleStateRunning : BlackHoleStateStarting;
+    return g_session->presentedOnce.load() ? BlackHoleStateRunning : BlackHoleStateStarting;
 }
 
 const char* BlackHole_GetError(void) { return g_error; }
 
 double BlackHole_GetIdleSeconds(void) {
-    return CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType);
-}
-
-bool BlackHole_HasScreenPermission(void) {
-    if (@available(macOS 10.15, *)) {
-        return CGPreflightScreenCaptureAccess();
-    }
-    return true;
-}
-
-bool BlackHole_RequestScreenPermission(void) {
-    if (@available(macOS 10.15, *)) {
-        return CGRequestScreenCaptureAccess();
-    }
-    return true;
+    return CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState,
+                                                  kCGAnyInputEventType);
 }
 
 const char* BlackHole_GetPresetName(int index) {
-    if (index >= 0 && index < 16) {
-        return DEFAULT_PRESET_NAMES[index];
-    }
+    if (index >= 0 && index < 16) return DEFAULT_PRESET_NAMES[index];
     return "Custom";
 }
 
