@@ -1,0 +1,7 @@
+{
+ "fill":{"linear-gradient":["srgb:0.12400,0.16200,0.26000,1.00000","srgb:0.00800,0.00900,0.02800,1.00000"]},
+ "groups":[
+ {"layers":[{"image-name":"Horizon.svg","name":"Event horizon"}],"shadow":{"kind":"neutral","opacity":0.5},"specular":true,"translucency":{"enabled":true,"value":0.15}},
+ {"layers":[{"image-name":"Orbit.svg","name":"Accretion disk"}],"specular":true,"translucency":{"enabled":true,"value":0.2}}
+ ],"supported-platforms":{"squares":"shared"}
+}
