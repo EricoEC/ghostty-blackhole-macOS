@@ -12,3 +12,4 @@
 | 预设 | 支持预设文件、顺序/循环/随机和时长；没有原版完整编辑器及实时预览。浮现预览是独立功能。 |
 | 诊断与更新 | RendererController.swift 提供启动错误和日志；没有 Windows 版完整诊断操作或自动检查更新。 |
 | 捕获后端 | ScreenCaptureKit + OpenGL，不提供 DXGI/WGC/D3D 切换。截图排除受系统限制。 |
+| 定时显示、倒计时 | Windows 的 ScheduleConfig.qml 在当前 macOS 设置中没有对应入口。 |

@@ -7,7 +7,8 @@ BUILD_DIR="$PROJECT_DIR/.build"
 APP="$BUILD_DIR/BlackHole.app"
 DMG_NAME="BlackHole-v3.2.0-macOS.dmg"
 DMG_PATH="$PROJECT_DIR/release/$DMG_NAME"
-STAGE_DIR="$BUILD_DIR/dmg_stage"
+STAGE_DIR="$(mktemp -d)"
+trap 'rm -rf "$STAGE_DIR"' EXIT
 
 echo "=== Packaging DMG for Black Hole for macOS ==="
 
@@ -17,7 +18,7 @@ if [ ! -d "$APP" ]; then
     "$PROJECT_DIR/Scripts/build_macos.sh"
 fi
 
-rm -rf "$STAGE_DIR" "$DMG_PATH"
+rm -f "$DMG_PATH"
 mkdir -p "$STAGE_DIR" "$PROJECT_DIR/release"
 
 echo "-- 复制 BlackHole.app 到暂存目录..."
