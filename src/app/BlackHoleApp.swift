@@ -198,8 +198,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // 开机自启时直接进入上次的运行状态，不弹出面板（原版 launchMinimized）。
             if self.controls.config.autoStart {
                 self.controls.setEnabled(true)
-            } else {
-                self.showPanel()
             }
             if ProcessInfo.processInfo.environment["BLACKHOLE_AUTOSTART"] != nil {
                 self.panel.orderOut(nil)
